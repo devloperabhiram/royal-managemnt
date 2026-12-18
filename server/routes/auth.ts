@@ -115,6 +115,7 @@ function issueSessionCookie(res: import('express').Response, user: AuthUser & { 
   res.cookie('gr_session', token, {
     httpOnly: true,
     sameSite: 'lax',
+    secure: Boolean(process.env.VERCEL),
     maxAge: 24 * 60 * 60 * 1000,
     path: '/',
   });
