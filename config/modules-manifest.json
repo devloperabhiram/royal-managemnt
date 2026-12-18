@@ -1,0 +1,20 @@
+{
+  "hub": "GrandRoyale-Module-Manifest",
+  "totalModules": 14,
+  "modules": [
+    { "key": "dashboard", "name": "Dashboard", "category": "Core", "roles": ["gm", "front_desk", "housekeeping", "pos", "accounts"] },
+    { "key": "frontdesk", "name": "Front Desk", "category": "Core", "roles": ["gm", "front_desk"] },
+    { "key": "reservations", "name": "Reservations & Tape Chart", "category": "Core", "roles": ["gm", "front_desk"] },
+    { "key": "rooms", "name": "Room Management", "category": "Core", "roles": ["gm", "front_desk", "housekeeping"] },
+    { "key": "guests", "name": "Guest CRM", "category": "Core", "roles": ["gm", "front_desk", "pos"] },
+    { "key": "housekeeping", "name": "Housekeeping", "category": "Core", "roles": ["gm", "front_desk", "housekeeping"] },
+    { "key": "restaurant", "name": "Restaurant & KOT", "category": "Operations", "roles": ["gm", "front_desk", "pos"] },
+    { "key": "inventory", "name": "Inventory", "category": "Operations", "roles": ["gm", "housekeeping", "pos", "accounts"] },
+    { "key": "purchases", "name": "Purchase Mgmt", "category": "Operations", "roles": ["gm", "accounts"] },
+    { "key": "finance", "name": "Expenses & Finance", "category": "Finance", "roles": ["gm", "accounts"] },
+    { "key": "staff", "name": "Staff Management", "category": "HR", "roles": ["gm", "accounts"] },
+    { "key": "maintenance", "name": "Maintenance", "category": "Operations", "roles": ["gm", "front_desk", "housekeeping"] },
+    { "key": "reports", "name": "Reports & Analytics", "category": "Analytics", "roles": ["gm", "accounts"] },
+    { "key": "settings", "name": "Settings", "category": "Admin", "roles": ["gm", "accounts"] }
+  ]
+}

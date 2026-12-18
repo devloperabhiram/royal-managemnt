@@ -1,0 +1,212 @@
+import crypto from 'node:crypto';
+import type { Request, Response, NextFunction } from 'express';
+import { db } from '../db/client.ts';
+import { evaluateAndEnforceHotelSubscription } from '../services/subscriptionGuard.ts';
+
+export type UserRole =
+  | 'super_admin'
+  | 'admin'
+  | 'platform_team'
+  | 'developer'
+  | 'owner'
+  | 'gm'
+  | 'manager'
+  | 'front_desk'
+  | 'housekeeping'
+  | 'pos'
+  | 'accounts'
+  | 'cleaner'
+  | 'staff';
+
+export interface AuthUser {
+  id: number;
+  firebase_uid: string | null;
+  email: string;
+  full_name: string;
+  initials: string;
+  role: UserRole;
+  role_label: string;
+  department: string;
+  hotel_id: string | null;
+  hotel_name: string | null;
+  status: string;
+  email_verified: number;
+  session_version?: number;
+}
+
+declare global {
+  namespace Express {
+    interface Request {
+      user?: AuthUser;
+    }
+  }
+}
+
+const TOKEN_SECRET = process.env.SESSION_SECRET || 'grand_royale_saas_secret_fallback_2026';
+
+export function signToken(payload: { userId: number; role: UserRole; exp: number; sv?: number }): string {
+  const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+export function verifyToken(token: string): { userId: number; role: UserRole; exp: number; sv?: number } | null {
+  try {
+    const [data, sig] = token.split('.');
+    if (!data || !sig) return null;
+    const expected = crypto.createHmac('sha256', TOKEN_SECRET).update(data).digest('base64url');
+    if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+    const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+    if (!parsed.exp || Date.now() > parsed.exp) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookies(cookieHeader?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > -1) {
+      out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return out;
+}
+
+export function requireAuth(req: Request, res: Response, next: NextFunction) {
+  const cookies = parseCookies(req.headers.cookie);
+  const bearer = req.headers.authorization?.startsWith('Bearer ')
+    ? req.headers.authorization.slice(7)
+    : undefined;
+  const token = cookies.gr_session || bearer;
+
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required' });
+    return;
+  }
+
+  const decoded = verifyToken(token);
+  if (!decoded) {
+    res.status(401).json({ error: 'Session expired or invalid' });
+    return;
+  }
+
+  const user = db
+    .prepare(
+      `SELECT u.id, u.firebase_uid, u.email, u.full_name, u.initials, u.role, u.role_label,
+              u.department, u.hotel_id, h.hotel_name, u.status, u.email_verified, u.session_version
+       FROM users u
+       LEFT JOIN hotels h ON h.id = u.hotel_id
+       WHERE u.id = ?`
+    )
+    .get(decoded.userId) as AuthUser | undefined;
+
+  if (!user || user.status !== 'active') {
+    res.status(401).json({ error: 'Account is inactive, suspended, or not found' });
+    return;
+  }
+
+  if (decoded.sv !== undefined && user.session_version !== undefined && decoded.sv !== user.session_version) {
+    res.status(401).json({ error: 'Session revoked by administrator. Please sign in again.' });
+    return;
+  }
+
+  if (user.hotel_id) {
+    const subVerdict = evaluateAndEnforceHotelSubscription(user.hotel_id);
+    if (subVerdict?.autoDeactivate) {
+      res.status(403).json({
+        error: 'Subscription expired after 1-day grace bonus. Portal has been auto-deactivated — contact Super Admin to renew.',
+      });
+      return;
+    }
+    const hotel = db.prepare('SELECT status FROM hotels WHERE id = ?').get(user.hotel_id) as { status: string } | undefined;
+    if (!hotel || hotel.status !== 'active') {
+      res.status(403).json({ error: 'This hotel property is currently suspended or inactive' });
+      return;
+    }
+  }
+
+  req.user = user;
+  next();
+}
+
+export function requireRoles(...allowedRoles: UserRole[]) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    if (!allowedRoles.includes(req.user.role)) {
+      res.status(403).json({ error: 'Access denied for your role' });
+      return;
+    }
+    next();
+  };
+}
+
+export function requirePlatformAccess(
+  sectionKey: string,
+  action: 'view' | 'create' | 'edit' | 'delete' | 'approve' = 'view'
+) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    if (req.user.role === 'super_admin') {
+      next();
+      return;
+    }
+    if (req.user.role === 'developer' && sectionKey.startsWith('dev-')) {
+      const override = db
+        .prepare('SELECT can_view, can_create, can_edit, can_delete, can_approve FROM platform_user_permissions WHERE user_id = ? AND section_key = ?')
+        .get(req.user.id, sectionKey) as Record<string, number> | undefined;
+      if (!override) {
+        next();
+        return;
+      }
+      const field = `can_${action}`;
+      if (override.can_view && override[field]) {
+        next();
+        return;
+      }
+      res.status(403).json({ error: 'Permission denied for this developer action.' });
+      return;
+    }
+    if (req.user.role === 'admin' || req.user.role === 'platform_team') {
+      const perm = db
+        .prepare('SELECT can_view, can_create, can_edit, can_delete, can_approve FROM platform_user_permissions WHERE user_id = ? AND section_key = ?')
+        .get(req.user.id, sectionKey) as Record<string, number> | undefined;
+      const field = `can_${action}`;
+      if (perm && perm.can_view && perm[field]) {
+        next();
+        return;
+      }
+      res.status(403).json({ error: `Permission denied: "${sectionKey}" (${action}) is not assigned to your Admin role.` });
+      return;
+    }
+    res.status(403).json({ error: 'Access denied for your role' });
+  };
+}
+
+export function resolveHotelId(req: Request): string | null {
+  if (!req.user) return null;
+  const qHotel = ((req.query.hotelId as string) || (req.headers['x-hotel-id'] as string) || '').trim();
+  if (req.user.role === 'super_admin' || req.user.role === 'developer' || req.user.role === 'admin' || req.user.role === 'platform_team') {
+    if (qHotel) return qHotel;
+    const first = db.prepare("SELECT id FROM hotels WHERE status = 'active' ORDER BY created_at LIMIT 1").get() as
+      | { id: string }
+      | undefined;
+    return first?.id || null;
+  }
+  if (req.user.role === 'owner' && qHotel) {
+    const owned = db
+      .prepare("SELECT id FROM hotels WHERE id = ? AND lower(owner_email) = lower(?) AND status != 'inactive'")
+      .get(qHotel, req.user.email) as { id: string } | undefined;
+    if (owned?.id) return owned.id;
+  }
+  return req.user.hotel_id;
+}

@@ -1,0 +1,15 @@
+{
+  "project": "Hospitality Cloud SaaS PMS",
+  "version": "3.0.0",
+  "stack": {
+    "frontend": ["React 19", "Vite 8", "TypeScript", "TSX", "Tailwind CSS v4", "Motion", "HTML5", "CSS3", "Vanilla JS Bridge"],
+    "backend": ["Node.js", "Express", "SQLite (WAL)", "Python 3.13 + Pandas + NumPy", "Java 21 Module Hub", "C/C++17 Native Kernel"],
+    "cloud": ["Firebase Auth", "Cloud Firestore", "Firebase Realtime Database", "Firebase Analytics (Measurement ID)", "Supabase Storage", "Resend Email", "n8n Webhooks"],
+    "clientStorage": ["IndexedDB (GrandRoyalePMS_IDB)", "localStorage (Theme)"]
+  },
+  "credit": {
+    "text": "Developed with ❤️ by Abhiram",
+    "author": "Abhiram Behera",
+    "url": "https://abhirambehera.netlify.app"
+  }
+}

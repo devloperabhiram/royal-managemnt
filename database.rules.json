@@ -1,0 +1,45 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "presence": {
+      "$hotelId": {
+        ".read": "auth != null && ((root.child('users').child(auth.uid).child('role').val() == 'super_admin' && root.child('users').child(auth.uid).child('status').val() == 'active') || (root.child('users').child(auth.uid).child('status').val() == 'active' && root.child('users').child(auth.uid).child('hotelId').val() == $hotelId))",
+        "$uid": {
+          ".read": "auth != null && ((root.child('users').child(auth.uid).child('role').val() == 'super_admin' && root.child('users').child(auth.uid).child('status').val() == 'active') || (root.child('users').child(auth.uid).child('status').val() == 'active' && root.child('users').child(auth.uid).child('hotelId').val() == $hotelId))",
+          ".write": "auth != null && auth.uid == $uid && root.child('users').child(auth.uid).child('status').val() == 'active' && root.child('users').child(auth.uid).child('hotelId').val() == $hotelId",
+          ".validate": "newData.hasChildren(['uid', 'role', 'online', 'lastSeen']) && newData.child('uid').val() == auth.uid && newData.child('online').isBoolean() && newData.child('lastSeen').isString()"
+        }
+      }
+    },
+    "live_room_status": {
+      "$hotelId": {
+        ".read": "auth != null && ((root.child('users').child(auth.uid).child('role').val() == 'super_admin' && root.child('users').child(auth.uid).child('status').val() == 'active') || (root.child('users').child(auth.uid).child('status').val() == 'active' && root.child('users').child(auth.uid).child('hotelId').val() == $hotelId))",
+        "$roomNumber": {
+          ".write": "auth != null && ((root.child('users').child(auth.uid).child('role').val() == 'super_admin' && root.child('users').child(auth.uid).child('status').val() == 'active') || (root.child('users').child(auth.uid).child('status').val() == 'active' && root.child('users').child(auth.uid).child('hotelId').val() == $hotelId))",
+          ".validate": "newData.hasChildren(['status', 'hkStatus', 'updatedAt']) && newData.child('status').isString() && newData.child('hkStatus').isString() && newData.child('updatedAt').isString()"
+        }
+      }
+    },
+    "live_kot_queue": {
+      "$hotelId": {
+        ".read": "auth != null && ((root.child('users').child(auth.uid).child('role').val() == 'super_admin' && root.child('users').child(auth.uid).child('status').val() == 'active') || (root.child('users').child(auth.uid).child('status').val() == 'active' && root.child('users').child(auth.uid).child('hotelId').val() == $hotelId))",
+        "$kotId": {
+          ".write": "auth != null && ((root.child('users').child(auth.uid).child('role').val() == 'super_admin' && root.child('users').child(auth.uid).child('status').val() == 'active') || (root.child('users').child(auth.uid).child('status').val() == 'active' && root.child('users').child(auth.uid).child('hotelId').val() == $hotelId))",
+          ".validate": "newData.hasChildren(['status', 'updatedAt']) && newData.child('status').isString() && newData.child('updatedAt').isString()"
+        }
+      }
+    },
+    "platform_status": {
+      ".read": "auth != null && root.child('users').child(auth.uid).child('status').val() == 'active' && (root.child('users').child(auth.uid).child('role').val() == 'super_admin' || root.child('users').child(auth.uid).child('role').val() == 'developer')",
+      ".write": "auth != null && root.child('users').child(auth.uid).child('status').val() == 'active' && (root.child('users').child(auth.uid).child('role').val() == 'super_admin' || root.child('users').child(auth.uid).child('role').val() == 'developer')"
+    },
+    "users": {
+      "$uid": {
+        ".read": "auth != null && (auth.uid == $uid || (root.child('users').child(auth.uid).child('role').val() == 'super_admin' && root.child('users').child(auth.uid).child('status').val() == 'active'))",
+        ".write": "auth != null && root.child('users').child(auth.uid).child('role').val() == 'super_admin' && root.child('users').child(auth.uid).child('status').val() == 'active'",
+        ".validate": "newData.hasChildren(['uid', 'email', 'role', 'status']) && newData.child('uid').val() == $uid"
+      }
+    }
+  }
+}

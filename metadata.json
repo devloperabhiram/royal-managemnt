@@ -1,0 +1,6 @@
+{
+  "name": "Grand Royale Hotel Management System",
+  "description": "Enterprise-grade luxury hotel property management SaaS dashboard for front desk, reservations, room rack, housekeeping, and financial operations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

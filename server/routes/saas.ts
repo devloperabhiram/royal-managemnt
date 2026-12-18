@@ -1,0 +1,762 @@
+import { Router } from 'express';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { db, logAudit } from '../db/client.ts';
+import { hashPassword, makeInitials, provisionCleanRoomsForHotel } from '../db/seed.ts';
+import { requireAuth, requirePlatformAccess, requireRoles, type UserRole } from '../middleware/auth.ts';
+import {
+  generateEmailVerificationLink,
+  isFirebaseAdminConfigured,
+  isFirebaseClientConfigured,
+  provisionFirebaseAccount,
+  removeFirebaseAccount,
+  syncFirebaseUserStatus,
+  syncHotelDocToFirebase,
+} from '../services/firebaseAdmin.ts';
+import {
+  isN8nConfigured,
+  isResendConfigured,
+  isSupabaseConfigured,
+  listSupabaseFiles,
+  sendEmailViaResend,
+  triggerN8nAutomation,
+  uploadFileToSupabase,
+} from '../services/integrations.ts';
+
+export const saasRouter = Router();
+saasRouter.use(requireAuth);
+
+const ROLE_LABELS: Record<UserRole, string> = {
+  super_admin: 'Super Admin',
+  admin: 'Platform Admin',
+  platform_team: 'Platform Team',
+  developer: 'System Developer',
+  owner: 'Hotel Owner',
+  gm: 'General Manager',
+  manager: 'Hotel Manager',
+  front_desk: 'Front Desk',
+  housekeeping: 'Housekeeping Lead',
+  pos: 'Restaurant / POS',
+  accounts: 'Accounts',
+  cleaner: 'Room Attendant / Cleaner',
+  staff: 'Hotel Staff',
+};
+
+// --- SUPER ADMIN: HOTELS & OWNERS MANAGEMENT ---
+saasRouter.get('/superadmin/overview', requirePlatformAccess('sa-dashboard', 'view'), (_req, res) => {
+  const hotels = db
+    .prepare(
+      `SELECT h.*,
+        (SELECT COUNT(*) FROM rooms r WHERE r.hotel_id = h.id) as room_count,
+        (SELECT COUNT(*) FROM users u WHERE u.hotel_id = h.id) as user_count,
+        (SELECT COUNT(*) FROM reservations res WHERE res.hotel_id = h.id) as booking_count
+       FROM hotels h ORDER BY h.created_at DESC`
+    )
+    .all();
+
+  const users = db
+    .prepare(
+      `SELECT u.id, u.firebase_uid, u.email, u.full_name, u.initials, u.role, u.role_label,
+              u.department, u.hotel_id, h.hotel_name, u.status, u.email_verified, u.created_by, u.created_at
+       FROM users u LEFT JOIN hotels h ON h.id = u.hotel_id
+       ORDER BY u.id DESC`
+    )
+    .all();
+
+  res.json({ hotels, users });
+});
+
+saasRouter.post('/superadmin/hotels', requirePlatformAccess('sa-properties', 'create'), async (req, res) => {
+  try {
+    const {
+      hotel_name,
+      branch_name,
+      owner_name,
+      owner_email,
+      owner_password,
+      total_rooms,
+      plan,
+      gstin,
+      address,
+      phone,
+      subscription_days,
+    } = req.body as Record<string, string | number>;
+
+    const cleanName = String(hotel_name || '').trim();
+    const cleanEmail = String(owner_email || '').trim().toLowerCase();
+    const cleanOwner = String(owner_name || '').trim();
+    const rawPass = String(owner_password || '');
+
+    if (!cleanName || !cleanEmail || !cleanOwner || rawPass.length < 6) {
+      res.status(400).json({ error: 'Hotel name, owner name, valid email, and password (6+ chars) are required.' });
+      return;
+    }
+
+    const existingUser = db.prepare('SELECT id FROM users WHERE email = ?').get(cleanEmail);
+    if (existingUser) {
+      res.status(409).json({ error: 'An account with this owner email already exists.' });
+      return;
+    }
+
+    const hotelId = `HTL-${Date.now().toString(36).toUpperCase()}`;
+    const today = new Date().toISOString().slice(0, 10);
+    const roomCount = Math.max(0, Number(total_rooms || 0));
+
+    // Provision Firebase Auth + Firestore if configured
+    const fbResult = await provisionFirebaseAccount({
+      email: cleanEmail,
+      password: rawPass,
+      displayName: cleanOwner,
+      role: 'owner',
+      hotelId,
+      hotelName: cleanName,
+      emailVerified: true,
+    });
+
+    const subDays = Math.max(1, Number(subscription_days || 30));
+    const subStart = new Date();
+    const subExp = new Date(subStart.getTime() + subDays * 86400_000);
+
+    db.prepare(
+      `INSERT INTO hotels (id, hotel_name, branch_name, address, phone, email, gstin, business_date, total_rooms, plan, owner_uid, owner_email, owner_name, status, verified, subscription_started_at, subscription_expires_at, subscription_status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, 'active')`
+    ).run(
+      hotelId,
+      cleanName,
+      String(branch_name || 'Main Property'),
+      String(address || ''),
+      String(phone || ''),
+      cleanEmail,
+      String(gstin || ''),
+      today,
+      roomCount,
+      String(plan || 'Enterprise SaaS'),
+      fbResult.uid,
+      cleanEmail,
+      cleanOwner,
+      subStart.toISOString(),
+      subExp.toISOString()
+    );
+
+    db.prepare(
+      `INSERT INTO saas_subscription_history (hotel_id, action, days_added, previous_expiry, new_expiry, performed_by, notes)
+       VALUES (?, 'created', ?, '', ?, ?, ?)`
+    ).run(hotelId, subDays, subExp.toISOString(), req.user!.email, `Initial ${subDays}-day subscription created`);
+
+    db.prepare(
+      `INSERT INTO users (firebase_uid, email, password_hash, full_name, initials, role, role_label, department, hotel_id, status, email_verified, created_by)
+       VALUES (?, ?, ?, ?, ?, 'owner', 'Hotel Owner', 'Ownership', ?, 'active', 1, ?)`
+    ).run(fbResult.uid, cleanEmail, hashPassword(rawPass), cleanOwner, makeInitials(cleanOwner), hotelId, req.user!.email);
+
+    if (roomCount > 0) {
+      provisionCleanRoomsForHotel(hotelId, roomCount);
+    }
+
+    await syncHotelDocToFirebase({
+      id: hotelId,
+      hotel_name: cleanName,
+      branch_name: String(branch_name || 'Main Property'),
+      owner_email: cleanEmail,
+      owner_name: cleanOwner,
+      status: 'active',
+      verified: 1,
+      total_rooms: roomCount,
+    });
+
+    // Send Welcome + Verification email via Resend if configured
+    if (isResendConfigured()) {
+      const verifyHtml = fbResult.verifyLink
+        ? `<p><a href="${fbResult.verifyLink}">Verify Email Address</a></p>`
+        : '';
+      await sendEmailViaResend({
+        to: cleanEmail,
+        subject: `Welcome to ${cleanName} — Owner Portal Ready`,
+        html: `<h2>Welcome, ${cleanOwner}</h2><p>Your property portal for <strong>${cleanName}</strong> (${hotelId}) is now active.</p>${verifyHtml}`,
+      });
+    }
+
+    // Trigger n8n automation if configured
+    await triggerN8nAutomation('hotel.created', {
+      hotelId,
+      hotelName: cleanName,
+      ownerEmail: cleanEmail,
+      totalRooms: roomCount,
+    });
+
+    logAudit(hotelId, 'superadmin', 'create_hotel', `Hotel Created: ${cleanName}`, `Owner ${cleanOwner} (${cleanEmail}) • ${roomCount} rooms`, req.user!.full_name, req.user!.role_label);
+
+    const hotel = db.prepare('SELECT * FROM hotels WHERE id = ?').get(hotelId);
+    res.status(201).json({ hotel, firebaseProvisioned: fbResult.provisioned });
+  } catch (err) {
+    console.error('Create hotel error:', err);
+    res.status(500).json({ error: 'An internal error occurred.' });
+  }
+});
+
+saasRouter.patch('/superadmin/hotels/:id', requirePlatformAccess('sa-properties', 'edit'), async (req, res) => {
+  try {
+    const id = req.params.id;
+    const existing = db.prepare('SELECT * FROM hotels WHERE id = ?').get(id) as
+      | {
+          id: string;
+          hotel_name: string;
+          branch_name: string;
+          owner_email: string;
+          owner_name: string;
+          status: string;
+          verified: number;
+          total_rooms: number;
+        }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Hotel not found' });
+      return;
+    }
+
+    const { hotel_name, branch_name, status, verified, plan, gstin, address, phone } = req.body as Record<string, string | number | boolean>;
+
+    db.prepare(
+      `UPDATE hotels SET
+        hotel_name = COALESCE(?, hotel_name),
+        branch_name = COALESCE(?, branch_name),
+        status = COALESCE(?, status),
+        verified = COALESCE(?, verified),
+        plan = COALESCE(?, plan),
+        gstin = COALESCE(?, gstin),
+        address = COALESCE(?, address),
+        phone = COALESCE(?, phone),
+        updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      hotel_name !== undefined ? String(hotel_name) : null,
+      branch_name !== undefined ? String(branch_name) : null,
+      status !== undefined ? String(status) : null,
+      verified !== undefined ? (verified ? 1 : 0) : null,
+      plan !== undefined ? String(plan) : null,
+      gstin !== undefined ? String(gstin) : null,
+      address !== undefined ? String(address) : null,
+      phone !== undefined ? String(phone) : null,
+      id
+    );
+
+    const updated = db.prepare('SELECT * FROM hotels WHERE id = ?').get(id) as typeof existing;
+    await syncHotelDocToFirebase(updated);
+    logAudit(id, 'superadmin', 'update_hotel', `Hotel Updated: ${updated.hotel_name}`, `Status: ${updated.status}, Verified: ${Boolean(updated.verified)}`, req.user!.full_name, req.user!.role_label);
+    res.json({ hotel: updated });
+  } catch (err) {
+    console.error('Update hotel error:', err);
+    res.status(500).json({ error: 'An internal error occurred.' });
+  }
+});
+
+saasRouter.delete('/superadmin/hotels/:id', requirePlatformAccess('sa-properties', 'delete'), async (req, res) => {
+  try {
+    const id = req.params.id;
+    const hotelUsers = db.prepare('SELECT firebase_uid, email FROM users WHERE hotel_id = ?').all(id) as Array<{
+      firebase_uid: string | null;
+      email: string;
+    }>;
+    for (const u of hotelUsers) {
+      await removeFirebaseAccount(u.firebase_uid, u.email);
+    }
+    db.prepare('DELETE FROM hotels WHERE id = ?').run(id);
+    logAudit(null, 'superadmin', 'delete_hotel', `Hotel Deleted: ${id}`, 'Removed tenant and associated accounts', req.user!.full_name, req.user!.role_label);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Delete hotel error:', err);
+    res.status(500).json({ error: 'An internal error occurred.' });
+  }
+});
+
+// Super Admin: Full User Management (create/edit/suspend/activate/verify/delete any user)
+saasRouter.post('/superadmin/users', requirePlatformAccess('sa-owners', 'create'), async (req, res) => {
+  try {
+    const {
+      email, password, full_name, role, hotel_id, department, custom_role_name, permissions,
+    } = req.body as {
+      email?: string;
+      password?: string;
+      full_name?: string;
+      role?: string;
+      hotel_id?: string | null;
+      department?: string;
+      custom_role_name?: string;
+      permissions?: Array<{
+        section_key: string;
+        can_view?: boolean;
+        can_create?: boolean;
+        can_edit?: boolean;
+        can_delete?: boolean;
+        can_approve?: boolean;
+      }>;
+    };
+    const cleanEmail = (email || '').trim().toLowerCase();
+    const cleanName = (full_name || '').trim();
+    const userRole = (role || 'owner') as UserRole;
+    if (req.user!.role !== 'super_admin' && (userRole === 'super_admin' || userRole === 'admin' || userRole === 'developer')) {
+      res.status(403).json({ error: 'Only Super Admin may provision Super Admin, Admin, or Developer accounts.' });
+      return;
+    }
+
+    if (!cleanEmail || !cleanName || !password || password.length < 6) {
+      res.status(400).json({ error: 'Email, full name, and password (6+ chars) are required.' });
+      return;
+    }
+    if (db.prepare('SELECT id FROM users WHERE email = ?').get(cleanEmail)) {
+      res.status(409).json({ error: 'User with this email already exists.' });
+      return;
+    }
+
+    let hotelName: string | null = null;
+    if (hotel_id) {
+      const h = db.prepare('SELECT hotel_name FROM hotels WHERE id = ?').get(hotel_id) as { hotel_name: string } | undefined;
+      if (!h) {
+        res.status(404).json({ error: 'Selected hotel not found.' });
+        return;
+      }
+      hotelName = h.hotel_name;
+    }
+
+    const fb = await provisionFirebaseAccount({
+      email: cleanEmail,
+      password,
+      displayName: cleanName,
+      role: userRole,
+      hotelId: hotel_id || null,
+      hotelName,
+      emailVerified: true,
+    });
+
+    const ins = db
+      .prepare(
+        `INSERT INTO users (firebase_uid, email, password_hash, full_name, initials, role, role_label, department, hotel_id, status, email_verified, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?)`
+      )
+      .run(
+        fb.uid,
+        cleanEmail,
+        hashPassword(password),
+        cleanName,
+        makeInitials(cleanName),
+        userRole,
+        ROLE_LABELS[userRole] || userRole,
+        department || 'Operations',
+        hotel_id || null,
+        req.user!.email
+      );
+
+    const createdId = Number(ins.lastInsertRowid);
+    if (Array.isArray(permissions) && permissions.length > 0) {
+      const stmt = db.prepare(
+        `INSERT INTO platform_user_permissions (user_id, section_key, custom_role_name, can_view, can_create, can_edit, can_delete, can_approve, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(user_id, section_key) DO UPDATE SET
+           custom_role_name = excluded.custom_role_name,
+           can_view = excluded.can_view,
+           can_create = excluded.can_create,
+           can_edit = excluded.can_edit,
+           can_delete = excluded.can_delete,
+           can_approve = excluded.can_approve,
+           updated_at = datetime('now')`
+      );
+      for (const p of permissions) {
+        stmt.run(
+          createdId,
+          p.section_key,
+          custom_role_name || '',
+          p.can_view ? 1 : 0,
+          p.can_create ? 1 : 0,
+          p.can_edit ? 1 : 0,
+          p.can_delete ? 1 : 0,
+          p.can_approve ? 1 : 0
+        );
+      }
+    }
+
+    await triggerN8nAutomation('user.created', { email: cleanEmail, role: userRole, hotelId: hotel_id || null });
+
+    const created = db
+      .prepare('SELECT id, firebase_uid, email, full_name, initials, role, role_label, department, hotel_id, status, email_verified, created_at FROM users WHERE id = ?')
+      .get(createdId);
+    res.status(201).json({ user: created });
+  } catch (err) {
+    console.error('Create user error:', err);
+    res.status(500).json({ error: 'An internal error occurred.' });
+  }
+});
+
+saasRouter.patch('/superadmin/users/:id', requirePlatformAccess('sa-owners', 'edit'), async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const existing = db
+      .prepare('SELECT u.*, h.hotel_name FROM users u LEFT JOIN hotels h ON h.id = u.hotel_id WHERE u.id = ?')
+      .get(id) as { id: number; firebase_uid: string | null; email: string; full_name: string; role: UserRole; hotel_id: string | null; hotel_name: string | null; status: string; email_verified: number } | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+
+    const { full_name, role, status, email_verified, password, hotel_id } = req.body as {
+      full_name?: string;
+      role?: UserRole;
+      status?: string;
+      email_verified?: boolean;
+      password?: string;
+      hotel_id?: string | null;
+    };
+
+    const nextRole = role ?? existing.role;
+    const nextStatus = status ?? existing.status;
+    const nextVerified = email_verified !== undefined ? (email_verified ? 1 : 0) : existing.email_verified;
+    const nextHotelId = hotel_id !== undefined ? hotel_id : existing.hotel_id;
+
+    db.prepare(
+      `UPDATE users SET
+        full_name = COALESCE(?, full_name),
+        role = ?,
+        role_label = ?,
+        status = ?,
+        email_verified = ?,
+        hotel_id = ?,
+        password_hash = COALESCE(?, password_hash),
+        updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      full_name ?? null,
+      nextRole,
+      ROLE_LABELS[nextRole] || nextRole,
+      nextStatus,
+      nextVerified,
+      nextHotelId,
+      password && password.length >= 6 ? hashPassword(password) : null,
+      id
+    );
+
+    const hRow = nextHotelId
+      ? (db.prepare('SELECT hotel_name FROM hotels WHERE id = ?').get(nextHotelId) as { hotel_name: string } | undefined)
+      : undefined;
+
+    await syncFirebaseUserStatus({
+      uid: existing.firebase_uid,
+      email: existing.email,
+      role: nextRole,
+      hotelId: nextHotelId,
+      hotelName: hRow?.hotel_name || null,
+      status: nextStatus,
+      emailVerified: Boolean(nextVerified),
+    });
+
+    logAudit(nextHotelId, 'superadmin', 'update_user', `Account Updated: ${existing.email}`, `Role: ${nextRole}, Status: ${nextStatus}`, req.user!.full_name, req.user!.role_label);
+
+    const updated = db
+      .prepare('SELECT u.id, u.email, u.full_name, u.role, u.role_label, u.hotel_id, h.hotel_name, u.status, u.email_verified FROM users u LEFT JOIN hotels h ON h.id = u.hotel_id WHERE u.id = ?')
+      .get(id);
+    res.json({ user: updated });
+  } catch (err) {
+    console.error('Update user error:', err);
+    res.status(500).json({ error: 'An internal error occurred.' });
+  }
+});
+
+saasRouter.delete('/superadmin/users/:id', requirePlatformAccess('sa-owners', 'delete'), async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (id === req.user!.id) {
+      res.status(400).json({ error: 'Cannot delete your own active session account.' });
+      return;
+    }
+    const existing = db.prepare('SELECT firebase_uid, email FROM users WHERE id = ?').get(id) as
+      | { firebase_uid: string | null; email: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    await removeFirebaseAccount(existing.firebase_uid, existing.email);
+    db.prepare('DELETE FROM users WHERE id = ?').run(id);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Delete user error:', err);
+    res.status(500).json({ error: 'An internal error occurred.' });
+  }
+});
+
+saasRouter.post('/superadmin/users/:id/resend-verification', requirePlatformAccess('sa-owners', 'edit'), async (req, res) => {
+  try {
+    const u = db.prepare('SELECT email, full_name FROM users WHERE id = ?').get(Number(req.params.id)) as
+      | { email: string; full_name: string }
+      | undefined;
+    if (!u) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    const link = await generateEmailVerificationLink(u.email);
+    const emailRes = await sendEmailViaResend({
+      to: u.email,
+      subject: 'Account Email Verification',
+      html: `<p>Hello ${u.full_name},</p><p>${link ? `<a href="${link}">Click here to verify your email</a>` : 'Your account verification has been requested by the platform administrator.'}</p>`,
+    });
+    res.json({ ok: true, emailDispatched: emailRes.sent });
+  } catch (err) {
+    console.error('Verification dispatch error:', err);
+    res.status(500).json({ error: 'An internal error occurred.' });
+  }
+});
+
+// --- TENANT TEAM HIERARCHY (OWNER -> GM/MANAGER -> STAFF/CLEANER/DESK) ---
+const ALLOWED_SUB_ROLES: Record<string, UserRole[]> = {
+  owner: ['gm', 'manager', 'front_desk', 'housekeeping', 'pos', 'accounts', 'cleaner', 'staff'],
+  gm: ['manager', 'front_desk', 'housekeeping', 'pos', 'accounts', 'cleaner', 'staff'],
+  manager: ['front_desk', 'housekeeping', 'pos', 'accounts', 'cleaner', 'staff'],
+};
+
+saasRouter.get('/team', requireRoles('owner', 'gm', 'manager'), (req, res) => {
+  const hotelId = req.user!.hotel_id;
+  const members = db
+    .prepare(
+      `SELECT id, email, full_name, initials, role, role_label, department, status, email_verified, created_by, created_at
+       FROM users WHERE hotel_id = ? ORDER BY id DESC`
+    )
+    .all(hotelId);
+  res.json({ members, allowedRoles: ALLOWED_SUB_ROLES[req.user!.role] || [] });
+});
+
+saasRouter.post('/team', requireRoles('owner', 'gm', 'manager'), async (req, res) => {
+  try {
+    const hotelId = req.user!.hotel_id;
+    if (!hotelId) {
+      res.status(400).json({ error: 'No property assigned to your account.' });
+      return;
+    }
+    const { email, password, full_name, role, department } = req.body as Record<string, string>;
+    const allowed = ALLOWED_SUB_ROLES[req.user!.role] || [];
+    const targetRole = role as UserRole;
+
+    if (!allowed.includes(targetRole)) {
+      res.status(403).json({ error: 'You are not permitted to create accounts with that role.' });
+      return;
+    }
+
+    const cleanEmail = (email || '').trim().toLowerCase();
+    const cleanName = (full_name || '').trim();
+    if (!cleanEmail || !cleanName || !password || password.length < 6) {
+      res.status(400).json({ error: 'Name, valid email, and password (6+ chars) are required.' });
+      return;
+    }
+    if (db.prepare('SELECT id FROM users WHERE email = ?').get(cleanEmail)) {
+      res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
+
+    const fb = await provisionFirebaseAccount({
+      email: cleanEmail,
+      password,
+      displayName: cleanName,
+      role: targetRole,
+      hotelId,
+      hotelName: req.user!.hotel_name,
+      emailVerified: true,
+    });
+
+    const ins = db
+      .prepare(
+        `INSERT INTO users (firebase_uid, email, password_hash, full_name, initials, role, role_label, department, hotel_id, status, email_verified, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?)`
+      )
+      .run(
+        fb.uid,
+        cleanEmail,
+        hashPassword(password),
+        cleanName,
+        makeInitials(cleanName),
+        targetRole,
+        ROLE_LABELS[targetRole],
+        department || 'Hotel Operations',
+        hotelId,
+        req.user!.email
+      );
+
+    if (isResendConfigured()) {
+      await sendEmailViaResend({
+        to: cleanEmail,
+        subject: `Staff Portal Access — ${req.user!.hotel_name}`,
+        html: `<p>Hello ${cleanName},</p><p>You have been granted <strong>${ROLE_LABELS[targetRole]}</strong> access to <strong>${req.user!.hotel_name}</strong>.</p>`,
+      });
+    }
+
+    logAudit(hotelId, 'team', 'create_member', `Team Account Created: ${cleanName}`, `${ROLE_LABELS[targetRole]} (${cleanEmail})`, req.user!.full_name, req.user!.role_label);
+
+    const created = db
+      .prepare('SELECT id, email, full_name, initials, role, role_label, department, status, email_verified, created_at FROM users WHERE id = ?')
+      .get(Number(ins.lastInsertRowid));
+    res.status(201).json({ member: created });
+  } catch (err) {
+    console.error('Team create error:', err);
+    res.status(500).json({ error: 'An internal error occurred.' });
+  }
+});
+
+saasRouter.patch('/team/:id', requireRoles('owner', 'gm', 'manager'), async (req, res) => {
+  try {
+    const hotelId = req.user!.hotel_id;
+    const id = Number(req.params.id);
+    const target = db.prepare('SELECT * FROM users WHERE id = ? AND hotel_id = ?').get(id, hotelId) as
+      | { id: number; firebase_uid: string | null; email: string; role: UserRole; status: string }
+      | undefined;
+
+    if (!target) {
+      res.status(404).json({ error: 'Team member not found in your property' });
+      return;
+    }
+    const allowed = ALLOWED_SUB_ROLES[req.user!.role] || [];
+    if (!allowed.includes(target.role)) {
+      res.status(403).json({ error: 'Cannot modify a higher or equal authority role.' });
+      return;
+    }
+
+    const { status, role } = req.body as { status?: string; role?: UserRole };
+    const nextRole = role && allowed.includes(role) ? role : target.role;
+    const nextStatus = status ?? target.status;
+
+    db.prepare('UPDATE users SET status = ?, role = ?, role_label = ?, updated_at = datetime("now") WHERE id = ?').run(
+      nextStatus,
+      nextRole,
+      ROLE_LABELS[nextRole],
+      id
+    );
+
+    await syncFirebaseUserStatus({
+      uid: target.firebase_uid,
+      email: target.email,
+      role: nextRole,
+      hotelId: hotelId || null,
+      hotelName: req.user!.hotel_name,
+      status: nextStatus,
+    });
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Team update error:', err);
+    res.status(500).json({ error: 'An internal error occurred.' });
+  }
+});
+
+// --- DEVELOPER PANEL: SYSTEM STATUS + JAVA & PYTHON ANTIVIRUS / BUG FINDER + STORAGE ---
+saasRouter.get('/developer/diagnostics', requireRoles('super_admin', 'developer'), (_req, res) => {
+  const hotelCount = (db.prepare('SELECT COUNT(*) as c FROM hotels').get() as { c: number }).c;
+  const userCount = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
+  const recentScans = db.prepare('SELECT id, engine, antivirus_status, files_scanned, threats_count, bugs_count, triggered_by, created_at FROM security_scans ORDER BY id DESC LIMIT 10').all();
+
+  res.json({
+    runtime: {
+      nodeVersion: process.version,
+      platform: process.platform,
+      uptimeSec: Math.round(process.uptime()),
+      memoryMb: Math.round(process.memoryUsage().rss / 1024 / 1024),
+    },
+    counts: { hotelCount, userCount },
+    integrations: {
+      firebaseClientConfigured: isFirebaseClientConfigured(),
+      firebaseAdminConfigured: isFirebaseAdminConfigured(),
+      firebaseRtdbConfigured: Boolean(process.env.FIREBASE_DATABASE_URL || process.env.VITE_FIREBASE_DATABASE_URL),
+      firebaseMeasurementConfigured: Boolean(process.env.VITE_FIREBASE_MEASUREMENT_ID),
+      firestoreDatabaseId: process.env.FIREBASE_FIRESTORE_DATABASE_ID || '(default)',
+      supabaseStorageConfigured: isSupabaseConfigured(),
+      resendEmailConfigured: isResendConfigured(),
+      n8nWebhookConfigured: isN8nConfigured(),
+      geminiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
+    },
+    recentScans,
+  });
+});
+
+saasRouter.post('/developer/security-scan', requireRoles('super_admin', 'developer'), (req, res) => {
+  const ROOT = process.cwd();
+  const pyLocal = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python313', 'python.exe');
+  const pyBin = fs.existsSync(pyLocal) ? pyLocal : 'python';
+
+  let pythonScan: Record<string, unknown> = { antivirusStatus: 'UNAVAILABLE' };
+  try {
+    const out = execFileSync(pyBin, [path.join(ROOT, 'engines', 'python', 'security_scanner.py')], {
+      encoding: 'utf8',
+      timeout: 15000,
+    });
+    pythonScan = JSON.parse(out);
+  } catch (err) {
+    pythonScan = { antivirusStatus: 'ERROR', error: err instanceof Error ? err.message : 'Python scan failed' };
+  }
+
+  let javaScan: Record<string, unknown> = { antivirusStatus: 'UNAVAILABLE' };
+  const devTools = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'dev_tools');
+  const classesDir = path.join(ROOT, 'engines', 'java', 'out');
+  let javaBin: string | null = null;
+  if (fs.existsSync(devTools)) {
+    for (const entry of fs.readdirSync(devTools)) {
+      const candidate = path.join(devTools, entry, 'bin', 'java.exe');
+      if (fs.existsSync(candidate)) { javaBin = candidate; break; }
+    }
+  }
+  if (javaBin && fs.existsSync(path.join(classesDir, 'com', 'grandroyale', 'hub', 'SecurityBugFinder.class'))) {
+    try {
+      const out = execFileSync(javaBin, ['-cp', classesDir, 'com.grandroyale.hub.SecurityBugFinder'], {
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+      javaScan = JSON.parse(out);
+    } catch (err) {
+      javaScan = { antivirusStatus: 'ERROR', error: err instanceof Error ? err.message : 'Java scan failed' };
+    }
+  }
+
+  const pyFiles = Number(pythonScan.filesScanned || 0);
+  const pyBugs = Number(pythonScan.bugCount || 0);
+  const pyThreats = Array.isArray(pythonScan.threats) ? pythonScan.threats.length : 0;
+  const javaThreats = Number(javaScan.threatHits || 0);
+  const overallStatus = pyThreats === 0 && javaThreats === 0 ? 'CLEAN' : 'THREAT_DETECTED';
+
+  db.prepare(
+    `INSERT INTO security_scans (engine, antivirus_status, files_scanned, threats_count, bugs_count, report_json, triggered_by)
+     VALUES ('Java+Python Self-Coded Scanner', ?, ?, ?, ?, ?, ?)`
+  ).run(overallStatus, pyFiles, pyThreats + javaThreats, pyBugs, JSON.stringify({ pythonScan, javaScan }), req.user!.email);
+
+  res.json({ overallStatus, pythonScan, javaScan });
+});
+
+saasRouter.post('/developer/test-n8n', requireRoles('super_admin', 'developer'), async (req, res) => {
+  const result = await triggerN8nAutomation('platform.diagnostic_ping', {
+    triggeredBy: req.user!.email,
+    timestamp: new Date().toISOString(),
+  });
+  res.json(result);
+});
+
+saasRouter.post('/storage/upload', requireAuth, async (req, res) => {
+  const { fileName, contentType, base64Content, folder } = req.body as {
+    fileName: string;
+    contentType?: string;
+    base64Content: string;
+    folder?: string;
+  };
+  if (!fileName || !base64Content) {
+    res.status(400).json({ error: 'File name and content are required' });
+    return;
+  }
+  const hotelId = req.user!.hotel_id || 'platform';
+  const buffer = Buffer.from(base64Content, 'base64');
+  const result = await uploadFileToSupabase({
+    hotelId,
+    folder: folder || 'documents',
+    fileName,
+    contentType: contentType || 'application/octet-stream',
+    buffer,
+  });
+  res.json(result);
+});
+
+saasRouter.get('/storage/files', requireAuth, async (req, res) => {
+  const hotelId = req.user!.hotel_id || 'platform';
+  const result = await listSupabaseFiles(hotelId, (req.query.folder as string) || 'documents');
+  res.json(result);
+});

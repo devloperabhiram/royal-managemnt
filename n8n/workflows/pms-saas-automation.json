@@ -1,0 +1,112 @@
+{
+  "name": "Hospitality Cloud SaaS PMS — Master Automation Workflow",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "pms-events",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "PMS Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+                "conditions": [
+                  { "leftValue": "={{ $json.body.event }}", "rightValue": "booking.created", "operator": { "type": "string", "operation": "equals" } }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "booking.created"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+                "conditions": [
+                  { "leftValue": "={{ $json.body.event }}", "rightValue": "guest.checkout", "operator": { "type": "string", "operation": "equals" } }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "guest.checkout"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+                "conditions": [
+                  { "leftValue": "={{ $json.body.event }}", "rightValue": "maintenance.created", "operator": { "type": "string", "operation": "equals" } }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "maintenance.created"
+            }
+          ]
+        }
+      },
+      "id": "event-router",
+      "name": "Route PMS Event",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:3000/api/n8n/inbound",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-N8N-API-KEY", "value": "={{ $env.N8N_API_KEY }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"action\": \"create_notification\",\n  \"hotelId\": \"{{ $json.body.payload.hotelId }}\",\n  \"data\": {\n    \"title\": \"n8n Processed: {{ $json.body.event }}\",\n    \"description\": \"Workflow executed at {{ $json.body.timestamp }}\",\n    \"type\": \"info\"\n  }\n}"
+      },
+      "id": "callback-pms",
+      "name": "Callback to PMS Inbound API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [760, 260]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"ok\": true, \"handledBy\": \"n8n\", \"event\": \"{{ $('PMS Webhook Trigger').item.json.body.event }}\" }"
+      },
+      "id": "webhook-response",
+      "name": "Respond to PMS",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1020, 260]
+    }
+  ],
+  "connections": {
+    "PMS Webhook Trigger": {
+      "main": [[{ "node": "Route PMS Event", "type": "main", "index": 0 }]]
+    },
+    "Route PMS Event": {
+      "main": [
+        [{ "node": "Callback to PMS Inbound API", "type": "main", "index": 0 }],
+        [{ "node": "Callback to PMS Inbound API", "type": "main", "index": 0 }],
+        [{ "node": "Callback to PMS Inbound API", "type": "main", "index": 0 }]
+      ]
+    },
+    "Callback to PMS Inbound API": {
+      "main": [[{ "node": "Respond to PMS", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" }
+}

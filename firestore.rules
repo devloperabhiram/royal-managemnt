@@ -1,0 +1,1269 @@
+rules_version = '2';
+
+// ============================================================================
+// Assumed Data Model & Security Architecture (Prototype - Review Before Prod)
+// ============================================================================
+//
+// Multi-Tenant Hotel SaaS Platform (Cloud Firestore Security Rules)
+//
+// 1. Collection: /users/{uid}
+//    Document ID: Firebase Auth UID
+//    Required Fields:
+//      - uid: string (1..128, must equal {uid}, immutable)
+//      - email: string (valid email format, 3..254)
+//      - role: string ('super_admin' | 'developer' | 'owner' | 'gm' | 'manager' |
+//                      'front_desk' | 'housekeeping' | 'pos' | 'accounts' |
+//                      'cleaner' | 'staff')
+//      - hotelId: string | null (null ONLY for platform roles; 1..128 for tenant roles)
+//      - status: string ('active' | 'suspended' | 'inactive' | 'pending_verification')
+//    Optional Fields:
+//      - hotelName: string | null (0..150)
+//      - emailVerified: bool
+//      - displayName: string (1..120)
+//      - fullName / full_name: string (1..120)
+//      - phone: string (5..30)
+//      - department: string (1..60)
+//      - role_label: string (1..60)
+//      - initials: string (1..8)
+//      - createdBy: string (1..128, immutable)
+//      - createdAt: timestamp (recent on create, immutable)
+//      - updatedAt: timestamp (recent)
+//
+// 2. Collection: /hotels/{hotelId}
+//    Document ID: Unique Hotel ID
+//    Required Fields:
+//      - name OR hotelName: string (1..150)
+//      - ownerUid: string (1..128, immutable to non-super_admin)
+//      - verified: bool (immutable to non-super_admin)
+//      - status: string ('active' | 'trial' | 'suspended' | 'inactive' | 'pending')
+//    Optional Fields (Safe Metadata + SaaS Config):
+//      - hotelId: string (must equal {hotelId}, immutable)
+//      - name: string (1..150)
+//      - hotelName: string (1..150)
+//      - ownerEmail: string (valid email or empty)
+//      - ownerName: string (0..120)
+//      - totalRooms: int (0..5000)
+//      - branchName: string (1..120)
+//      - tagline: string (0..200)
+//      - address: string (0..300)
+//      - phone: string (empty or 5..30)
+//      - email: string (valid email, 3..254)
+//      - gstin: string (0..20)
+//      - currency: string (1..10)
+//      - checkinTime: string (1..20)
+//      - checkoutTime: string (1..20)
+//      - gstLowRate: number (0..100)
+//      - gstHighRate: number (0..100)
+//      - gstThreshold: number (0..1000000)
+//      - businessDate: string (8..40)
+//      - plan: string ('starter' | 'pro' | 'enterprise' | 'custom' | 'Starter' | 'Boutique Pro' | 'Enterprise SaaS', immutable to non-super_admin)
+//      - logoUrl: string (http/https URL, <= 500)
+//      - createdAt: timestamp (recent on create, immutable)
+//      - updatedAt: timestamp (recent)
+//
+// 3. Tenant Subcollections under /hotels/{hotelId}/{subcollection}/{docId}:
+//    Parent /hotels/{hotelId} MUST exist (prevents orphaned subcollection access).
+//    Accessible ONLY to super_admin OR active users with user.hotelId == hotelId
+//    and subcollection-appropriate RBAC roles:
+//      - rooms: operational room inventory & housekeeping status
+//      - guests: guest PII profiles (restricted from cleaner/staff)
+//      - reservations: bookings & check-in/out lifecycle
+//      - folios: guest billing folios
+//      - transactions: payment receipts/refunds (delete restricted to super_admin)
+//      - housekeeping_tasks: room cleaning tasks & state transitions
+//      - kitchen_orders: POS & room service KOTs
+//      - inventory: stock items & reorder levels
+//      - purchase_orders: vendor procurement orders
+//      - maintenance_tickets: engineering & OOO tickets
+//      - expenses: sensitive expense ledger (owner/gm/manager/accounts/super_admin)
+//      - staff: sensitive HR & salary records (owner/gm/manager/accounts/super_admin)
+//      - audit_logs: append-only tenant audit trail (update/delete super_admin only)
+//
+// 4. Platform Operations Collections:
+//    - /platform_logs/{logId}
+//    - /security_scans/{scanId}
+//    Accessible ONLY to active 'super_admin' and active 'developer'.
+//
+// ============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ========================================================================
+    // Core Authentication & User Profile Resolution Helpers
+    // ========================================================================
+
+    // Verify authenticated non-anonymous user
+    function isAuthenticated() {
+      return request.auth != null &&
+             (!('firebase' in request.auth.token) ||
+              !('sign_in_provider' in request.auth.token.firebase) ||
+              request.auth.token.firebase.sign_in_provider != 'anonymous');
+    }
+
+    // Verify Firebase Auth email_verified claim when present
+    function isEmailVerified() {
+      return isAuthenticated() &&
+             'email_verified' in request.auth.token &&
+             request.auth.token.email_verified == true;
+    }
+
+    // Check if document path owner matches authenticated UID
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // Check if the caller's /users/{uid} profile exists
+    function userDocExists() {
+      return isAuthenticated() &&
+             exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    // Fetch the caller's /users/{uid} profile data
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    // Caller must have an existing /users/{uid} document with status == 'active'
+    function isActiveUser() {
+      return userDocExists() &&
+             'status' in getUserData() &&
+             getUserData().status == 'active';
+    }
+
+    // Caller's active role check
+    function hasRole(role) {
+      return isActiveUser() &&
+             'role' in getUserData() &&
+             getUserData().role == role;
+    }
+
+    function hasAnyRole(roles) {
+      return isActiveUser() &&
+             'role' in getUserData() &&
+             getUserData().role in roles;
+    }
+
+    // Super Admin authority:
+    // - Active /users/{uid} doc with role == 'super_admin', OR
+    // - Bootstrapped custom claim role == 'super_admin' with verified email
+    //   (only when user doc does not yet exist, or when user doc is active).
+    function isSuperAdminClaim() {
+      return 'role' in request.auth.token &&
+             request.auth.token.role == 'super_admin';
+    }
+
+    function isSuperAdmin() {
+      return isAuthenticated() && (
+        (isActiveUser() && (
+          ('role' in getUserData() && getUserData().role == 'super_admin') ||
+          isSuperAdminClaim()
+        )) ||
+        (!userDocExists() &&
+          isSuperAdminClaim() &&
+          isEmailVerified())
+      );
+    }
+
+    // Active Developer authority
+    function isActiveDeveloper() {
+      return hasRole('developer');
+    }
+
+    // Platform Admin (Super Admin or Active Developer)
+    function isPlatformAdmin() {
+      return isSuperAdmin() || isActiveDeveloper();
+    }
+
+    // Caller's assigned hotelId (guaranteed non-empty string)
+    function myHotelId() {
+      return getUserData().hotelId;
+    }
+
+    function hasValidAssignedHotel() {
+      return isActiveUser() &&
+             'hotelId' in getUserData() &&
+             myHotelId() is string &&
+             myHotelId().size() >= 1 &&
+             myHotelId().size() <= 128;
+    }
+
+    // Active user strictly belonging to the target {hotelId}
+    function isActiveHotelUser(hotelId) {
+      return hasValidAssignedHotel() &&
+             hotelId is string &&
+             hotelId.size() >= 1 &&
+             myHotelId() == hotelId;
+    }
+
+    // Role helpers scoped to hotel management hierarchy
+    function isActiveOwner() {
+      return hasValidAssignedHotel() && hasRole('owner');
+    }
+
+    function isActiveGM() {
+      return hasValidAssignedHotel() && hasRole('gm');
+    }
+
+    function isActiveManager() {
+      return hasValidAssignedHotel() && hasRole('manager');
+    }
+
+    // Parent /hotels/{hotelId} existence & operational status check
+    function hotelExists(hotelId) {
+      return exists(/databases/$(database)/documents/hotels/$(hotelId));
+    }
+
+    function isHotelOperational(hotelId) {
+      return hotelExists(hotelId) &&
+             'status' in get(/databases/$(database)/documents/hotels/$(hotelId)).data &&
+             get(/databases/$(database)/documents/hotels/$(hotelId)).data.status in ['active', 'trial'];
+    }
+
+    // Combined tenant access helpers
+    function canReadHotelSubcollection(hotelId, allowedRoles) {
+      return isSuperAdmin() ||
+             (hotelExists(hotelId) && isActiveHotelUser(hotelId) && hasAnyRole(allowedRoles));
+    }
+
+    function canWriteHotelSubcollection(hotelId, allowedRoles) {
+      return isSuperAdmin() ||
+             (isHotelOperational(hotelId) && isActiveHotelUser(hotelId) && hasAnyRole(allowedRoles));
+    }
+
+    // ========================================================================
+    // Role Hierarchy Constants
+    // ========================================================================
+
+    function platformRoles() {
+      return ['super_admin', 'developer'];
+    }
+
+    function tenantRoles() {
+      return [
+        'owner', 'gm', 'manager', 'front_desk',
+        'housekeeping', 'pos', 'accounts', 'cleaner', 'staff'
+      ];
+    }
+
+    function allRoles() {
+      return [
+        'super_admin', 'developer', 'owner', 'gm', 'manager',
+        'front_desk', 'housekeeping', 'pos', 'accounts', 'cleaner', 'staff'
+      ];
+    }
+
+    // Roles an owner can read within their hotel (excludes platform roles)
+    function ownerReadableRoles() {
+      return [
+        'owner', 'gm', 'manager', 'front_desk',
+        'housekeeping', 'pos', 'accounts', 'cleaner', 'staff'
+      ];
+    }
+
+    // Roles an owner can create/update/delete within their hotel (never owner/developer/super_admin)
+    function ownerManageableRoles() {
+      return [
+        'gm', 'manager', 'front_desk',
+        'housekeeping', 'pos', 'accounts', 'cleaner', 'staff'
+      ];
+    }
+
+    // Roles a gm can read/manage within their hotel (never owner/gm/developer/super_admin)
+    function gmManageableRoles() {
+      return [
+        'manager', 'front_desk', 'housekeeping',
+        'pos', 'accounts', 'cleaner', 'staff'
+      ];
+    }
+
+    // Roles a manager can read/manage within their hotel (never manager/owner/gm/developer/super_admin)
+    function managerManageableRoles() {
+      return [
+        'front_desk', 'housekeeping', 'pos',
+        'accounts', 'cleaner', 'staff'
+      ];
+    }
+
+    // ========================================================================
+    // Generic Field & Schema Validation Helpers
+    // ========================================================================
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isStrLen(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalStrLen(data, field, minLen, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             isStrLen(data[field], minLen, maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 3 &&
+             email.size() <= 254 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isOptionalEmailOrEmpty(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             data[field] == '' ||
+             isValidEmail(data[field]);
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+             url.size() >= 8 &&
+             url.size() <= 500 &&
+             (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function isRecentTimestamp(ts) {
+      return ts is timestamp &&
+             ts > request.time - duration.value(5, 'm') &&
+             ts <= request.time + duration.value(1, 'm');
+    }
+
+    function isOptionalTimestamp(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             data[field] is timestamp;
+    }
+
+    function isValidTimestampsOnWrite(data) {
+      return (!('createdAt' in data) ||
+                (resource == null
+                  ? isRecentTimestamp(data.createdAt)
+                  : ('createdAt' in resource.data && data.createdAt == resource.data.createdAt))) &&
+             (!('updatedAt' in data) || isRecentTimestamp(data.updatedAt));
+    }
+
+    function isNumRange(val, minVal, maxVal) {
+      return val is number && val >= minVal && val <= maxVal;
+    }
+
+    function isIntRange(val, minVal, maxVal) {
+      return val is int && val >= minVal && val <= maxVal;
+    }
+
+    function isValidHotelIdField(data, hotelId) {
+      return !('hotelId' in data) || data.hotelId == hotelId;
+    }
+
+    // ========================================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ========================================================================
+
+    function isValidUser(data, uid) {
+      return hasRequiredFields(['uid', 'email', 'role', 'hotelId', 'status']) &&
+             hasOnlyAllowedFields([
+               'uid', 'email', 'role', 'hotelId', 'hotelName', 'status',
+               'emailVerified', 'displayName', 'fullName', 'full_name', 'phone',
+               'department', 'role_label', 'initials',
+               'createdBy', 'createdAt', 'updatedAt'
+             ]) &&
+             isStrLen(data.uid, 1, 128) &&
+             data.uid == uid &&
+             isValidEmail(data.email) &&
+             data.role in allRoles() &&
+             (
+               (data.role in platformRoles() && data.hotelId == null) ||
+               (data.role in tenantRoles() && isStrLen(data.hotelId, 1, 128))
+             ) &&
+             data.status in ['active', 'suspended', 'inactive', 'pending_verification'] &&
+             isOptionalStrLen(data, 'hotelName', 0, 150) &&
+             (!('emailVerified' in data) || data.emailVerified is bool) &&
+             isOptionalStrLen(data, 'displayName', 1, 120) &&
+             isOptionalStrLen(data, 'fullName', 1, 120) &&
+             isOptionalStrLen(data, 'full_name', 1, 120) &&
+             isOptionalStrLen(data, 'phone', 5, 30) &&
+             isOptionalStrLen(data, 'department', 1, 60) &&
+             isOptionalStrLen(data, 'role_label', 1, 60) &&
+             isOptionalStrLen(data, 'initials', 1, 8) &&
+             isOptionalStrLen(data, 'createdBy', 1, 128) &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    function isValidHotel(data, hotelId) {
+      return hasRequiredFields(['ownerUid', 'verified', 'status']) &&
+             ('name' in data || 'hotelName' in data) &&
+             hasOnlyAllowedFields([
+               'hotelId', 'name', 'hotelName', 'ownerUid', 'ownerEmail', 'ownerName',
+               'verified', 'status', 'totalRooms',
+               'branchName', 'tagline', 'address', 'phone', 'email',
+               'gstin', 'currency', 'checkinTime', 'checkoutTime',
+               'gstLowRate', 'gstHighRate', 'gstThreshold', 'businessDate',
+               'plan', 'logoUrl', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidHotelIdField(data, hotelId) &&
+             (!('name' in data) || isStrLen(data.name, 1, 150)) &&
+             (!('hotelName' in data) || isStrLen(data.hotelName, 1, 150)) &&
+             isStrLen(data.ownerUid, 1, 128) &&
+             isOptionalEmailOrEmpty(data, 'ownerEmail') &&
+             isOptionalStrLen(data, 'ownerName', 0, 120) &&
+             data.verified is bool &&
+             data.status in ['active', 'trial', 'suspended', 'inactive', 'pending'] &&
+             (!('totalRooms' in data) || isIntRange(data.totalRooms, 0, 5000)) &&
+             isOptionalStrLen(data, 'branchName', 1, 120) &&
+             isOptionalStrLen(data, 'tagline', 0, 200) &&
+             isOptionalStrLen(data, 'address', 0, 300) &&
+             (!('phone' in data) || data.phone == null || data.phone == '' || isStrLen(data.phone, 5, 30)) &&
+             isOptionalEmailOrEmpty(data, 'email') &&
+             isOptionalStrLen(data, 'gstin', 0, 20) &&
+             isOptionalStrLen(data, 'currency', 1, 10) &&
+             isOptionalStrLen(data, 'checkinTime', 1, 20) &&
+             isOptionalStrLen(data, 'checkoutTime', 1, 20) &&
+             (!('gstLowRate' in data) || isNumRange(data.gstLowRate, 0, 100)) &&
+             (!('gstHighRate' in data) || isNumRange(data.gstHighRate, 0, 100)) &&
+             (!('gstThreshold' in data) || isNumRange(data.gstThreshold, 0, 1000000)) &&
+             isOptionalStrLen(data, 'businessDate', 8, 40) &&
+             (!('plan' in data) || data.plan in [
+               'starter', 'pro', 'enterprise', 'custom',
+               'Starter', 'Boutique Pro', 'Enterprise SaaS'
+             ]) &&
+             (!('logoUrl' in data) || data.logoUrl == null || isValidUrl(data.logoUrl)) &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    function isValidRoom(data, hotelId) {
+      return hasRequiredFields(['number', 'floor', 'type', 'tariff', 'status', 'hk_status']) &&
+             hasOnlyAllowedFields([
+               'hotelId', 'number', 'floor', 'type', 'tariff', 'status', 'hk_status',
+               'max_occupancy', 'amenities', 'notes', 'active_res_id',
+               'current_guest', 'checkout_date', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidHotelIdField(data, hotelId) &&
+             isStrLen(data.number, 1, 20) &&
+             isStrLen(data.floor, 1, 30) &&
+             isStrLen(data.type, 1, 60) &&
+             isNumRange(data.tariff, 0, 10000000) &&
+             data.status in ['available', 'occupied', 'reserved', 'dirty', 'cleaning', 'maintenance'] &&
+             data.hk_status in ['Clean', 'Dirty', 'Cleaning', 'Inspection', 'OOO'] &&
+             (!('max_occupancy' in data) || isIntRange(data.max_occupancy, 1, 20)) &&
+             (!('amenities' in data) ||
+               (data.amenities is list && data.amenities.size() <= 30) ||
+               isStrLen(data.amenities, 0, 1000)) &&
+             isOptionalStrLen(data, 'notes', 0, 1000) &&
+             isOptionalStrLen(data, 'active_res_id', 1, 64) &&
+             isOptionalStrLen(data, 'current_guest', 1, 120) &&
+             isOptionalStrLen(data, 'checkout_date', 8, 40) &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    function isValidGuest(data, hotelId) {
+      return hasRequiredFields(['full_name', 'phone']) &&
+             hasOnlyAllowedFields([
+               'hotelId', 'full_name', 'phone', 'email', 'city',
+               'id_type', 'id_number', 'loyalty_tier', 'preferences',
+               'company_name', 'gstin', 'total_stays', 'total_spend',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isValidHotelIdField(data, hotelId) &&
+             isStrLen(data.full_name, 1, 120) &&
+             isStrLen(data.phone, 5, 30) &&
+             isOptionalEmailOrEmpty(data, 'email') &&
+             isOptionalStrLen(data, 'city', 0, 80) &&
+             isOptionalStrLen(data, 'id_type', 0, 40) &&
+             isOptionalStrLen(data, 'id_number', 0, 64) &&
+             (!('loyalty_tier' in data) || data.loyalty_tier in ['Regular', 'Silver', 'Gold', 'VIP']) &&
+             isOptionalStrLen(data, 'preferences', 0, 1000) &&
+             isOptionalStrLen(data, 'company_name', 0, 120) &&
+             isOptionalStrLen(data, 'gstin', 0, 20) &&
+             (!('total_stays' in data) || isIntRange(data.total_stays, 0, 10000)) &&
+             (!('total_spend' in data) || isNumRange(data.total_spend, 0, 100000000)) &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    function isValidReservation(data, hotelId) {
+      return hasRequiredFields([
+               'guest_name', 'guest_phone', 'room_number', 'room_type',
+               'checkin_date', 'checkout_date', 'nights', 'nightly_rate', 'status'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'hotelId', 'guest_id', 'guest_name', 'guest_phone', 'guest_email',
+               'room_number', 'room_type', 'checkin_date', 'checkout_date', 'nights',
+               'nightly_rate', 'source', 'status', 'advance_paid', 'payment_status',
+               'arrival_time', 'notes', 'folio_id', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidHotelIdField(data, hotelId) &&
+             isOptionalStrLen(data, 'id', 1, 64) &&
+             (!('guest_id' in data) || data.guest_id == null || isStrLen(data.guest_id, 1, 64) || data.guest_id is int) &&
+             isStrLen(data.guest_name, 1, 120) &&
+             isStrLen(data.guest_phone, 5, 30) &&
+             isOptionalEmailOrEmpty(data, 'guest_email') &&
+             isStrLen(data.room_number, 1, 20) &&
+             isStrLen(data.room_type, 1, 60) &&
+             isStrLen(data.checkin_date, 8, 40) &&
+             isStrLen(data.checkout_date, 8, 40) &&
+             isIntRange(data.nights, 1, 365) &&
+             isNumRange(data.nightly_rate, 0, 10000000) &&
+             isOptionalStrLen(data, 'source', 1, 60) &&
+             data.status in ['Inquiry', 'Confirmed', 'Checked In', 'Checked Out', 'Cancelled', 'No-Show'] &&
+             (!('advance_paid' in data) || isNumRange(data.advance_paid, 0, 100000000)) &&
+             (!('payment_status' in data) || data.payment_status in ['Unpaid', 'Partial', 'Paid']) &&
+             isOptionalStrLen(data, 'arrival_time', 1, 30) &&
+             isOptionalStrLen(data, 'notes', 0, 1000) &&
+             (!('folio_id' in data) || data.folio_id == null || isStrLen(data.folio_id, 1, 64) || data.folio_id is int) &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    function isValidFolio(data, hotelId) {
+      return hasRequiredFields(['folio_no', 'reservation_id', 'guest_name', 'room_number', 'status']) &&
+             hasOnlyAllowedFields([
+               'hotelId', 'folio_no', 'reservation_id', 'guest_id', 'guest_name',
+               'room_number', 'status', 'invoice_no', 'items', 'gross_total',
+               'paid_total', 'settled_at', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidHotelIdField(data, hotelId) &&
+             isStrLen(data.folio_no, 1, 40) &&
+             isStrLen(data.reservation_id, 1, 64) &&
+             (!('guest_id' in data) || data.guest_id == null || isStrLen(data.guest_id, 1, 64) || data.guest_id is int) &&
+             isStrLen(data.guest_name, 1, 120) &&
+             isStrLen(data.room_number, 1, 20) &&
+             data.status in ['Open', 'Settled'] &&
+             isOptionalStrLen(data, 'invoice_no', 1, 40) &&
+             (!('items' in data) || (data.items is list && data.items.size() <= 200)) &&
+             (!('gross_total' in data) || isNumRange(data.gross_total, 0, 100000000)) &&
+             (!('paid_total' in data) || isNumRange(data.paid_total, 0, 100000000)) &&
+             (!('settled_at' in data) || data.settled_at == null || data.settled_at is timestamp || isStrLen(data.settled_at, 8, 40)) &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    function isValidTransaction(data, hotelId) {
+      return hasRequiredFields(['guest_name', 'ref_code', 'method', 'amount', 'tx_type', 'status']) &&
+             hasOnlyAllowedFields([
+               'id', 'hotelId', 'folio_id', 'reservation_id', 'shift_id',
+               'guest_name', 'ref_code', 'method', 'amount', 'tx_type',
+               'status', 'note', 'recorded_by', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidHotelIdField(data, hotelId) &&
+             isOptionalStrLen(data, 'id', 1, 64) &&
+             (!('folio_id' in data) || data.folio_id == null || isStrLen(data.folio_id, 1, 64) || data.folio_id is int) &&
+             isOptionalStrLen(data, 'reservation_id', 1, 64) &&
+             (!('shift_id' in data) || data.shift_id == null || isStrLen(data.shift_id, 1, 64) || data.shift_id is int) &&
+             isStrLen(data.guest_name, 1, 120) &&
+             isStrLen(data.ref_code, 1, 64) &&
+             isStrLen(data.method, 1, 40) &&
+             isNumRange(data.amount, 0, 100000000) &&
+             data.tx_type in ['Receipt', 'Refund', 'Posted'] &&
+             isStrLen(data.status, 1, 40) &&
+             isOptionalStrLen(data, 'note', 0, 500) &&
+             isOptionalStrLen(data, 'recorded_by', 1, 120) &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    function isValidHousekeepingTask(data, hotelId) {
+      return hasRequiredFields(['room_number', 'task_type', 'assigned_staff', 'priority', 'status']) &&
+             hasOnlyAllowedFields([
+               'id', 'hotelId', 'room_number', 'task_type', 'assigned_staff',
+               'priority', 'status', 'notes', 'completed_at', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidHotelIdField(data, hotelId) &&
+             isOptionalStrLen(data, 'id', 1, 64) &&
+             isStrLen(data.room_number, 1, 20) &&
+             isStrLen(data.task_type, 1, 60) &&
+             isStrLen(data.assigned_staff, 1, 120) &&
+             data.priority in ['Urgent', 'High', 'Normal'] &&
+             data.status in ['Pending', 'In Progress', 'Inspection', 'Completed'] &&
+             isOptionalStrLen(data, 'notes', 0, 1000) &&
+             (!('completed_at' in data) || data.completed_at == null || data.completed_at is timestamp || isStrLen(data.completed_at, 8, 40)) &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    function validHousekeepingTransition() {
+      let prev = 'status' in resource.data ? resource.data.status : '';
+      let next = request.resource.data.status;
+      return prev == next ||
+             (prev == 'Pending' && next in ['In Progress', 'Inspection', 'Completed']) ||
+             (prev == 'In Progress' && next in ['Pending', 'Inspection', 'Completed']) ||
+             (prev == 'Inspection' && next in ['In Progress', 'Completed']);
+    }
+
+    function isValidKitchenOrder(data, hotelId) {
+      return hasRequiredFields([
+               'order_type', 'guest_name', 'subtotal',
+               'gst_amount', 'total_amount', 'status', 'payment_status'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'hotelId', 'order_type', 'table_no', 'room_number',
+               'reservation_id', 'guest_name', 'items_json', 'items',
+               'subtotal', 'gst_amount', 'total_amount', 'status',
+               'payment_status', 'notes', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidHotelIdField(data, hotelId) &&
+             isOptionalStrLen(data, 'id', 1, 64) &&
+             data.order_type in ['Dine-In', 'Room Service'] &&
+             isOptionalStrLen(data, 'table_no', 1, 20) &&
+             isOptionalStrLen(data, 'room_number', 1, 20) &&
+             isOptionalStrLen(data, 'reservation_id', 1, 64) &&
+             isStrLen(data.guest_name, 1, 120) &&
+             isOptionalStrLen(data, 'items_json', 2, 10000) &&
+             (!('items' in data) || (data.items is list && data.items.size() <= 100)) &&
+             isNumRange(data.subtotal, 0, 10000000) &&
+             isNumRange(data.gst_amount, 0, 10000000) &&
+             isNumRange(data.total_amount, 0, 10000000) &&
+             data.status in ['New', 'Preparing', 'Ready', 'Served', 'Billed'] &&
+             data.payment_status in ['Open', 'Posted to Folio', 'Settled'] &&
+             isOptionalStrLen(data, 'notes', 0, 500) &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    function isValidInventoryItem(data, hotelId) {
+      return hasRequiredFields([
+               'sku', 'name', 'category', 'unit',
+               'current_stock', 'reorder_level', 'unit_cost'
+             ]) &&
+             hasOnlyAllowedFields([
+               'hotelId', 'sku', 'name', 'category', 'unit',
+               'current_stock', 'reorder_level', 'unit_cost',
+               'last_restocked', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidHotelIdField(data, hotelId) &&
+             isStrLen(data.sku, 1, 40) &&
+             isStrLen(data.name, 1, 120) &&
+             isStrLen(data.category, 1, 60) &&
+             isStrLen(data.unit, 1, 30) &&
+             isNumRange(data.current_stock, 0, 10000000) &&
+             isNumRange(data.reorder_level, 0, 10000000) &&
+             isNumRange(data.unit_cost, 0, 10000000) &&
+             (!('last_restocked' in data) || data.last_restocked == null || data.last_restocked is timestamp || isStrLen(data.last_restocked, 8, 40)) &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    function isValidPurchaseOrder(data, hotelId) {
+      return hasRequiredFields(['vendor_name', 'total_amount', 'status', 'created_by']) &&
+             hasOnlyAllowedFields([
+               'id', 'hotelId', 'vendor_id', 'vendor_name', 'items_json', 'items',
+               'total_amount', 'status', 'expected_date', 'received_date',
+               'notes', 'created_by', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidHotelIdField(data, hotelId) &&
+             isOptionalStrLen(data, 'id', 1, 64) &&
+             (!('vendor_id' in data) || data.vendor_id == null || isStrLen(data.vendor_id, 1, 64) || data.vendor_id is int) &&
+             isStrLen(data.vendor_name, 1, 120) &&
+             isOptionalStrLen(data, 'items_json', 2, 10000) &&
+             (!('items' in data) || (data.items is list && data.items.size() <= 100)) &&
+             isNumRange(data.total_amount, 0, 100000000) &&
+             data.status in ['Draft', 'Ordered', 'Received', 'Cancelled'] &&
+             isOptionalStrLen(data, 'expected_date', 8, 40) &&
+             isOptionalStrLen(data, 'received_date', 8, 40) &&
+             isOptionalStrLen(data, 'notes', 0, 1000) &&
+             isStrLen(data.created_by, 1, 120) &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    function isValidMaintenanceTicket(data, hotelId) {
+      return hasRequiredFields(['location', 'category', 'title', 'priority', 'assigned_to', 'status']) &&
+             hasOnlyAllowedFields([
+               'id', 'hotelId', 'room_number', 'location', 'category', 'title',
+               'description', 'priority', 'block_room_ooo', 'assigned_to',
+               'status', 'resolved_at', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidHotelIdField(data, hotelId) &&
+             isOptionalStrLen(data, 'id', 1, 64) &&
+             isOptionalStrLen(data, 'room_number', 1, 20) &&
+             isStrLen(data.location, 1, 120) &&
+             isStrLen(data.category, 1, 60) &&
+             isStrLen(data.title, 1, 160) &&
+             isOptionalStrLen(data, 'description', 0, 2000) &&
+             data.priority in ['Critical', 'High', 'Normal'] &&
+             (!('block_room_ooo' in data) || data.block_room_ooo is bool || isIntRange(data.block_room_ooo, 0, 1)) &&
+             isStrLen(data.assigned_to, 1, 120) &&
+             data.status in ['Open', 'In Progress', 'Resolved'] &&
+             (!('resolved_at' in data) || data.resolved_at == null || data.resolved_at is timestamp || isStrLen(data.resolved_at, 8, 40)) &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    function isValidExpense(data, hotelId) {
+      return hasRequiredFields(['category', 'vendor', 'amount', 'payment_mode', 'recorded_by', 'expense_date']) &&
+             hasOnlyAllowedFields([
+               'id', 'hotelId', 'category', 'vendor', 'amount', 'payment_mode',
+               'shift_id', 'reference_no', 'notes', 'recorded_by',
+               'expense_date', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidHotelIdField(data, hotelId) &&
+             isOptionalStrLen(data, 'id', 1, 64) &&
+             isStrLen(data.category, 1, 60) &&
+             isStrLen(data.vendor, 1, 120) &&
+             data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+             isStrLen(data.payment_mode, 1, 40) &&
+             (!('shift_id' in data) || data.shift_id == null || isStrLen(data.shift_id, 1, 64) || data.shift_id is int) &&
+             isOptionalStrLen(data, 'reference_no', 0, 64) &&
+             isOptionalStrLen(data, 'notes', 0, 1000) &&
+             isStrLen(data.recorded_by, 1, 120) &&
+             isStrLen(data.expense_date, 8, 40) &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    function isValidStaffRecord(data, hotelId) {
+      return hasRequiredFields(['emp_code', 'full_name', 'department', 'role_title', 'phone', 'status']) &&
+             hasOnlyAllowedFields([
+               'hotelId', 'uid', 'emp_code', 'full_name', 'department',
+               'role_title', 'phone', 'email', 'zone', 'shift_slot',
+               'salary_monthly', 'status', 'today_attendance',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isValidHotelIdField(data, hotelId) &&
+             isOptionalStrLen(data, 'uid', 1, 128) &&
+             isStrLen(data.emp_code, 1, 30) &&
+             isStrLen(data.full_name, 1, 120) &&
+             isStrLen(data.department, 1, 60) &&
+             isStrLen(data.role_title, 1, 80) &&
+             isStrLen(data.phone, 5, 30) &&
+             isOptionalEmailOrEmpty(data, 'email') &&
+             isOptionalStrLen(data, 'zone', 0, 60) &&
+             isOptionalStrLen(data, 'shift_slot', 1, 60) &&
+             (!('salary_monthly' in data) || isNumRange(data.salary_monthly, 0, 10000000)) &&
+             data.status in ['Active', 'Inactive', 'On Leave', 'Terminated'] &&
+             (!('today_attendance' in data) || data.today_attendance in ['Present', 'On Leave', 'Off Duty', 'Late']) &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    function isValidAuditLog(data, hotelId) {
+      return hasRequiredFields(['module', 'action', 'title', 'description', 'user_name', 'user_role']) &&
+             hasOnlyAllowedFields([
+               'hotelId', 'module', 'action', 'title', 'description',
+               'user_name', 'user_role', 'actorUid', 'targetId', 'createdAt'
+             ]) &&
+             isValidHotelIdField(data, hotelId) &&
+             isStrLen(data.module, 1, 60) &&
+             isStrLen(data.action, 1, 60) &&
+             isStrLen(data.title, 1, 200) &&
+             isStrLen(data.description, 1, 2000) &&
+             isStrLen(data.user_name, 1, 120) &&
+             data.user_role in allRoles() &&
+             (!('actorUid' in data) || (isStrLen(data.actorUid, 1, 128) && (isSuperAdmin() || data.actorUid == request.auth.uid))) &&
+             isOptionalStrLen(data, 'targetId', 1, 128) &&
+             (!('createdAt' in data) || isRecentTimestamp(data.createdAt));
+    }
+
+    function isValidPlatformLog(data) {
+      return hasRequiredFields(['level', 'source', 'message']) &&
+             hasOnlyAllowedFields([
+               'level', 'source', 'message', 'action',
+               'actorUid', 'actorEmail', 'hotelId', 'metadata', 'createdAt'
+             ]) &&
+             data.level in ['info', 'warn', 'error', 'critical', 'security'] &&
+             isStrLen(data.source, 1, 80) &&
+             isStrLen(data.message, 1, 2000) &&
+             isOptionalStrLen(data, 'action', 1, 80) &&
+             isOptionalStrLen(data, 'actorUid', 1, 128) &&
+             isOptionalEmailOrEmpty(data, 'actorEmail') &&
+             isOptionalStrLen(data, 'hotelId', 1, 128) &&
+             (!('metadata' in data) || (data.metadata is map && data.metadata.keys().size() <= 20)) &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    function isValidSecurityScan(data) {
+      return hasRequiredFields(['target', 'scanType', 'status', 'severity']) &&
+             hasOnlyAllowedFields([
+               'target', 'scanType', 'status', 'severity',
+               'hotelId', 'initiatedBy', 'summary', 'findingsCount',
+               'findings', 'startedAt', 'completedAt', 'createdAt', 'updatedAt'
+             ]) &&
+             isStrLen(data.target, 1, 200) &&
+             isStrLen(data.scanType, 1, 60) &&
+             data.status in ['pending', 'running', 'completed', 'failed'] &&
+             data.severity in ['low', 'medium', 'high', 'critical', 'none'] &&
+             isOptionalStrLen(data, 'hotelId', 1, 128) &&
+             isOptionalStrLen(data, 'initiatedBy', 1, 128) &&
+             isOptionalStrLen(data, 'summary', 0, 2000) &&
+             (!('findingsCount' in data) || isIntRange(data.findingsCount, 0, 10000)) &&
+             (!('findings' in data) || (data.findings is list && data.findings.size() <= 100)) &&
+             isOptionalTimestamp(data, 'startedAt') &&
+             isOptionalTimestamp(data, 'completedAt') &&
+             isValidTimestampsOnWrite(data);
+    }
+
+    // ========================================================================
+    // Collection Rules: /users/{uid}
+    // ========================================================================
+
+    match /users/{uid} {
+      // Read:
+      // - Self read (allows suspended/inactive users to inspect their status)
+      // - super_admin reads any user
+      // - Active owner reads tenant roles strictly within their own hotelId
+      // - Active gm reads gmManageableRoles strictly within their own hotelId
+      // - Active manager reads managerManageableRoles strictly within their own hotelId
+      allow read: if isAuthenticated() && (
+        isOwner(uid) ||
+        isSuperAdmin() ||
+        (isActiveOwner() &&
+          'hotelId' in resource.data &&
+          'role' in resource.data &&
+          resource.data.hotelId is string &&
+          resource.data.hotelId == myHotelId() &&
+          resource.data.role in ownerReadableRoles()) ||
+        (isActiveGM() &&
+          'hotelId' in resource.data &&
+          'role' in resource.data &&
+          resource.data.hotelId is string &&
+          resource.data.hotelId == myHotelId() &&
+          resource.data.role in gmManageableRoles()) ||
+        (isActiveManager() &&
+          'hotelId' in resource.data &&
+          'role' in resource.data &&
+          resource.data.hotelId is string &&
+          resource.data.hotelId == myHotelId() &&
+          resource.data.role in managerManageableRoles())
+      );
+
+      // Create:
+      // - super_admin can create any valid user (including owner, developer, super_admin, gm, etc.)
+      // - Active owner/gm/manager can create users strictly in their own hotelId
+      //   within their permitted role hierarchy (no self-creation or privilege escalation)
+      allow create: if isAuthenticated() &&
+        isValidUser(request.resource.data, uid) && (
+          isSuperAdmin() ||
+          ((!('emailVerified' in request.resource.data) || request.resource.data.emailVerified == false) && (
+            (uid != request.auth.uid && isActiveOwner() &&
+              request.resource.data.hotelId == myHotelId() &&
+              request.resource.data.role in ownerManageableRoles()) ||
+            (uid != request.auth.uid && isActiveGM() &&
+              request.resource.data.hotelId == myHotelId() &&
+              request.resource.data.role in gmManageableRoles()) ||
+            (uid != request.auth.uid && isActiveManager() &&
+              request.resource.data.hotelId == myHotelId() &&
+              request.resource.data.role in managerManageableRoles())
+          ))
+        );
+
+      // Update:
+      // - super_admin can update any user (uid and createdAt stay immutable)
+      // - Active user can update only safe self-profile fields (role, hotelId, hotelName, status, uid, email, emailVerified locked)
+      // - Active owner/gm/manager can update users strictly within their own hotelId
+      //   and strictly within their manageable role tier (both prior and new roles)
+      allow update: if isAuthenticated() &&
+        isValidUser(request.resource.data, uid) &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']) && (
+          isSuperAdmin() ||
+          (isOwner(uid) && isActiveUser() &&
+            areImmutableFieldsUnchanged([
+              'uid', 'email', 'role', 'hotelId', 'hotelName',
+              'status', 'emailVerified', 'createdAt', 'createdBy'
+            ])) ||
+          (areImmutableFieldsUnchanged(['uid', 'emailVerified', 'createdAt', 'createdBy']) && (
+            (uid != request.auth.uid && isActiveOwner() &&
+              'hotelId' in resource.data &&
+              'role' in resource.data &&
+              resource.data.hotelId == myHotelId() &&
+              request.resource.data.hotelId == myHotelId() &&
+              resource.data.role in ownerManageableRoles() &&
+              request.resource.data.role in ownerManageableRoles()) ||
+            (uid != request.auth.uid && isActiveGM() &&
+              'hotelId' in resource.data &&
+              'role' in resource.data &&
+              resource.data.hotelId == myHotelId() &&
+              request.resource.data.hotelId == myHotelId() &&
+              resource.data.role in gmManageableRoles() &&
+              request.resource.data.role in gmManageableRoles()) ||
+            (uid != request.auth.uid && isActiveManager() &&
+              'hotelId' in resource.data &&
+              'role' in resource.data &&
+              resource.data.hotelId == myHotelId() &&
+              request.resource.data.hotelId == myHotelId() &&
+              resource.data.role in managerManageableRoles() &&
+              request.resource.data.role in managerManageableRoles())
+          ))
+        );
+
+      // Delete:
+      // - super_admin can delete any user
+      // - Active owner/gm/manager can delete manageable users strictly within their own hotelId
+      allow delete: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (uid != request.auth.uid && isActiveOwner() &&
+          'hotelId' in resource.data &&
+          'role' in resource.data &&
+          resource.data.hotelId == myHotelId() &&
+          resource.data.role in ownerManageableRoles()) ||
+        (uid != request.auth.uid && isActiveGM() &&
+          'hotelId' in resource.data &&
+          'role' in resource.data &&
+          resource.data.hotelId == myHotelId() &&
+          resource.data.role in gmManageableRoles()) ||
+        (uid != request.auth.uid && isActiveManager() &&
+          'hotelId' in resource.data &&
+          'role' in resource.data &&
+          resource.data.hotelId == myHotelId() &&
+          resource.data.role in managerManageableRoles())
+      );
+    }
+
+    // ========================================================================
+    // Collection Rules: /hotels/{hotelId} & Tenant Subcollections
+    // ========================================================================
+
+    match /hotels/{hotelId} {
+      // Read: super_admin, active developer, or active users belonging to this hotelId
+      allow read: if isSuperAdmin() ||
+                    isActiveDeveloper() ||
+                    isActiveHotelUser(hotelId);
+
+      // Create & Delete: super_admin only
+      allow create: if isSuperAdmin() &&
+                      isValidHotel(request.resource.data, hotelId);
+
+      allow delete: if isSuperAdmin();
+
+      // Update:
+      // - super_admin can update any validated hotel fields (hotelId/createdAt immutable)
+      // - Active hotel owner can update safe metadata only (ownerUid, verified, status, plan immutable)
+      allow update: if isAuthenticated() &&
+        isValidHotel(request.resource.data, hotelId) &&
+        areImmutableFieldsUnchanged(['hotelId', 'createdAt']) && (
+          isSuperAdmin() ||
+          (isActiveHotelUser(hotelId) &&
+            isActiveOwner() &&
+            areImmutableFieldsUnchanged([
+              'hotelId', 'ownerUid', 'verified', 'status', 'plan', 'createdAt'
+            ]))
+        );
+
+      // ----------------------------------------------------------------------
+      // Subcollection: rooms
+      // ----------------------------------------------------------------------
+      match /rooms/{roomId} {
+        allow read: if canReadHotelSubcollection(hotelId, tenantRoles());
+
+        allow create: if canWriteHotelSubcollection(hotelId, ['owner', 'gm', 'manager']) &&
+                        isValidRoom(request.resource.data, hotelId);
+
+        allow update: if isValidRoom(request.resource.data, hotelId) &&
+          areImmutableFieldsUnchanged(['hotelId', 'createdAt']) && (
+            canWriteHotelSubcollection(hotelId, ['owner', 'gm', 'manager', 'front_desk']) ||
+            (canWriteHotelSubcollection(hotelId, ['housekeeping', 'cleaner']) &&
+              areImmutableFieldsUnchanged([
+                'hotelId', 'number', 'floor', 'type', 'tariff',
+                'max_occupancy', 'amenities', 'active_res_id',
+                'current_guest', 'checkout_date', 'createdAt'
+              ]))
+          );
+
+        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm', 'manager']);
+      }
+
+      // ----------------------------------------------------------------------
+      // Subcollection: guests (Contains PII - restricted from cleaner/staff/hk)
+      // ----------------------------------------------------------------------
+      match /guests/{guestId} {
+        allow read: if canReadHotelSubcollection(hotelId, [
+          'owner', 'gm', 'manager', 'front_desk', 'accounts', 'pos'
+        ]);
+
+        allow create: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager', 'front_desk'
+                        ]) &&
+                        isValidGuest(request.resource.data, hotelId);
+
+        allow update: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager', 'front_desk'
+                        ]) &&
+                        isValidGuest(request.resource.data, hotelId) &&
+                        areImmutableFieldsUnchanged(['hotelId', 'createdAt']);
+
+        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm']);
+      }
+
+      // ----------------------------------------------------------------------
+      // Subcollection: reservations
+      // ----------------------------------------------------------------------
+      match /reservations/{reservationId} {
+        allow read: if canReadHotelSubcollection(hotelId, [
+          'owner', 'gm', 'manager', 'front_desk', 'accounts', 'pos'
+        ]);
+
+        allow create: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager', 'front_desk'
+                        ]) &&
+                        isValidReservation(request.resource.data, hotelId);
+
+        allow update: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager', 'front_desk'
+                        ]) &&
+                        isValidReservation(request.resource.data, hotelId) &&
+                        areImmutableFieldsUnchanged(['id', 'hotelId', 'createdAt']) &&
+                        (
+                          isSuperAdmin() ||
+                          hasAnyRole(['owner', 'gm']) ||
+                          !('status' in resource.data && resource.data.status in ['Checked Out', 'Cancelled']) ||
+                          request.resource.data.status == resource.data.status
+                        );
+
+        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm']);
+      }
+
+      // ----------------------------------------------------------------------
+      // Subcollection: folios
+      // ----------------------------------------------------------------------
+      match /folios/{folioId} {
+        allow read: if canReadHotelSubcollection(hotelId, [
+          'owner', 'gm', 'manager', 'front_desk', 'accounts', 'pos'
+        ]);
+
+        allow create: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager', 'front_desk', 'accounts'
+                        ]) &&
+                        isValidFolio(request.resource.data, hotelId);
+
+        allow update: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager', 'front_desk', 'accounts', 'pos'
+                        ]) &&
+                        isValidFolio(request.resource.data, hotelId) &&
+                        areImmutableFieldsUnchanged(['hotelId', 'folio_no', 'reservation_id', 'createdAt']) &&
+                        (
+                          isSuperAdmin() ||
+                          hasAnyRole(['owner', 'gm', 'accounts']) ||
+                          ('status' in resource.data && resource.data.status == 'Open')
+                        );
+
+        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm']);
+      }
+
+      // ----------------------------------------------------------------------
+      // Subcollection: transactions (Financial ledger - delete super_admin only)
+      // ----------------------------------------------------------------------
+      match /transactions/{transactionId} {
+        allow read: if canReadHotelSubcollection(hotelId, [
+          'owner', 'gm', 'manager', 'front_desk', 'accounts'
+        ]);
+
+        allow create: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager', 'front_desk', 'accounts'
+                        ]) &&
+                        isValidTransaction(request.resource.data, hotelId);
+
+        allow update: if canWriteHotelSubcollection(hotelId, ['owner', 'gm', 'accounts']) &&
+                        isValidTransaction(request.resource.data, hotelId) &&
+                        areImmutableFieldsUnchanged([
+                          'id', 'hotelId', 'amount', 'tx_type', 'createdAt'
+                        ]);
+
+        allow delete: if isSuperAdmin();
+      }
+
+      // ----------------------------------------------------------------------
+      // Subcollection: housekeeping_tasks
+      // ----------------------------------------------------------------------
+      match /housekeeping_tasks/{taskId} {
+        allow read: if canReadHotelSubcollection(hotelId, tenantRoles());
+
+        allow create: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager', 'front_desk', 'housekeeping'
+                        ]) &&
+                        isValidHousekeepingTask(request.resource.data, hotelId);
+
+        allow update: if isValidHousekeepingTask(request.resource.data, hotelId) &&
+          areImmutableFieldsUnchanged(['id', 'hotelId', 'createdAt']) && (
+            canWriteHotelSubcollection(hotelId, [
+              'owner', 'gm', 'manager', 'front_desk', 'housekeeping'
+            ]) ||
+            (canWriteHotelSubcollection(hotelId, ['cleaner']) &&
+              validHousekeepingTransition() &&
+              areImmutableFieldsUnchanged([
+                'id', 'hotelId', 'room_number', 'task_type',
+                'assigned_staff', 'priority', 'createdAt'
+              ]))
+          );
+
+        allow delete: if canWriteHotelSubcollection(hotelId, [
+          'owner', 'gm', 'manager', 'housekeeping'
+        ]);
+      }
+
+      // ----------------------------------------------------------------------
+      // Subcollection: kitchen_orders
+      // ----------------------------------------------------------------------
+      match /kitchen_orders/{orderId} {
+        allow read: if canReadHotelSubcollection(hotelId, [
+          'owner', 'gm', 'manager', 'front_desk', 'pos', 'accounts', 'staff'
+        ]);
+
+        allow create: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager', 'front_desk', 'pos'
+                        ]) &&
+                        isValidKitchenOrder(request.resource.data, hotelId);
+
+        allow update: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager', 'front_desk', 'pos'
+                        ]) &&
+                        isValidKitchenOrder(request.resource.data, hotelId) &&
+                        areImmutableFieldsUnchanged(['id', 'hotelId', 'order_type', 'createdAt']);
+
+        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm', 'manager']);
+      }
+
+      // ----------------------------------------------------------------------
+      // Subcollection: inventory
+      // ----------------------------------------------------------------------
+      match /inventory/{itemId} {
+        allow read: if canReadHotelSubcollection(hotelId, [
+          'owner', 'gm', 'manager', 'housekeeping', 'pos', 'accounts', 'staff'
+        ]);
+
+        allow create: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager', 'accounts'
+                        ]) &&
+                        isValidInventoryItem(request.resource.data, hotelId);
+
+        allow update: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager', 'housekeeping', 'pos', 'accounts'
+                        ]) &&
+                        isValidInventoryItem(request.resource.data, hotelId) &&
+                        areImmutableFieldsUnchanged(['hotelId', 'sku', 'createdAt']);
+
+        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm', 'manager']);
+      }
+
+      // ----------------------------------------------------------------------
+      // Subcollection: purchase_orders
+      // ----------------------------------------------------------------------
+      match /purchase_orders/{poId} {
+        allow read: if canReadHotelSubcollection(hotelId, [
+          'owner', 'gm', 'manager', 'accounts'
+        ]);
+
+        allow create: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager', 'accounts'
+                        ]) &&
+                        isValidPurchaseOrder(request.resource.data, hotelId);
+
+        allow update: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager', 'accounts'
+                        ]) &&
+                        isValidPurchaseOrder(request.resource.data, hotelId) &&
+                        areImmutableFieldsUnchanged(['id', 'hotelId', 'created_by', 'createdAt']) &&
+                        (
+                          isSuperAdmin() ||
+                          hasAnyRole(['owner', 'gm']) ||
+                          !('status' in resource.data && resource.data.status in ['Received', 'Cancelled']) ||
+                          request.resource.data.status == resource.data.status
+                        );
+
+        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm']);
+      }
+
+      // ----------------------------------------------------------------------
+      // Subcollection: maintenance_tickets
+      // ----------------------------------------------------------------------
+      match /maintenance_tickets/{ticketId} {
+        allow read: if canReadHotelSubcollection(hotelId, tenantRoles());
+
+        allow create: if canWriteHotelSubcollection(hotelId, tenantRoles()) &&
+                        isValidMaintenanceTicket(request.resource.data, hotelId);
+
+        allow update: if canWriteHotelSubcollection(hotelId, tenantRoles()) &&
+                        isValidMaintenanceTicket(request.resource.data, hotelId) &&
+                        areImmutableFieldsUnchanged(['id', 'hotelId', 'createdAt']);
+
+        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm', 'manager']);
+      }
+
+      // ----------------------------------------------------------------------
+      // Subcollection: expenses (Sensitive financial records)
+      // ----------------------------------------------------------------------
+      match /expenses/{expenseId} {
+        allow read: if canReadHotelSubcollection(hotelId, [
+          'owner', 'gm', 'manager', 'accounts'
+        ]);
+
+        allow create: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager', 'accounts'
+                        ]) &&
+                        isValidExpense(request.resource.data, hotelId);
+
+        allow update: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'accounts'
+                        ]) &&
+                        isValidExpense(request.resource.data, hotelId) &&
+                        areImmutableFieldsUnchanged(['id', 'hotelId', 'recorded_by', 'createdAt']);
+
+        allow delete: if canWriteHotelSubcollection(hotelId, ['owner']);
+      }
+
+      // ----------------------------------------------------------------------
+      // Subcollection: staff (Contains PII & salary - restricted access)
+      // ----------------------------------------------------------------------
+      match /staff/{staffId} {
+        allow read: if canReadHotelSubcollection(hotelId, [
+          'owner', 'gm', 'manager', 'accounts'
+        ]);
+
+        allow create: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager'
+                        ]) &&
+                        isValidStaffRecord(request.resource.data, hotelId);
+
+        allow update: if canWriteHotelSubcollection(hotelId, [
+                          'owner', 'gm', 'manager'
+                        ]) &&
+                        isValidStaffRecord(request.resource.data, hotelId) &&
+                        areImmutableFieldsUnchanged(['hotelId', 'emp_code', 'createdAt']);
+
+        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm']);
+      }
+
+      // ----------------------------------------------------------------------
+      // Subcollection: audit_logs (Append-only for tenant roles)
+      // ----------------------------------------------------------------------
+      match /audit_logs/{logId} {
+        allow read: if canReadHotelSubcollection(hotelId, [
+          'owner', 'gm', 'manager', 'accounts'
+        ]);
+
+        allow create: if canWriteHotelSubcollection(hotelId, tenantRoles()) &&
+                        isValidAuditLog(request.resource.data, hotelId) &&
+                        (isSuperAdmin() || request.resource.data.user_role == getUserData().role);
+
+        allow update, delete: if isSuperAdmin();
+      }
+    }
+
+    // ========================================================================
+    // Platform-Wide Collections: /platform_logs & /security_scans
+    // ========================================================================
+
+    match /platform_logs/{logId} {
+      allow read: if isPlatformAdmin();
+      allow create: if isPlatformAdmin() &&
+                      isValidPlatformLog(request.resource.data);
+      allow update: if isPlatformAdmin() &&
+                      isValidPlatformLog(request.resource.data) &&
+                      areImmutableFieldsUnchanged(['createdAt']);
+      allow delete: if isPlatformAdmin();
+    }
+
+    match /security_scans/{scanId} {
+      allow read: if isPlatformAdmin();
+      allow create: if isPlatformAdmin() &&
+                      isValidSecurityScan(request.resource.data);
+      allow update: if isPlatformAdmin() &&
+                      isValidSecurityScan(request.resource.data) &&
+                      areImmutableFieldsUnchanged(['createdAt', 'startedAt']);
+      allow delete: if isPlatformAdmin();
+    }
+
+    // ========================================================================
+    // Default Deny (Catch-All)
+    // ========================================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
