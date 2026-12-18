@@ -4,7 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "engines": {
-    "node": "24.x"
+    "node": ">=22.0.0"
   },
   "scripts": {
     "dev": "tsx server/index.ts",
@@ -41,5 +41,8 @@
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "jwks-rsa": "3.2.2"
   }
 }
