@@ -17,7 +17,7 @@
       ]
     },
     {
-      "source": "/(robots\\.txt|sitemap\\.xml|site\\.webmanifest|favicon\\.svg|og-image\\.png|llms\\.txt)",
+      "source": "/(robots\\.txt|sitemap\\.xml|site\\.webmanifest|favicon\\.svg|og-image\\.png|llms\\.txt|googled07510a95c3ca3c0\\.html)",
       "headers": [
         { "key": "Cache-Control", "value": "public, max-age=3600, s-maxage=86400" },
         { "key": "X-Robots-Tag", "value": "all" }
@@ -44,7 +44,7 @@
       "destination": "/api/index"
     },
     {
-      "source": "/((?!api/|assets/|robots\\.txt|sitemap\\.xml|site\\.webmanifest|favicon\\.svg|og-image\\.png|llms\\.txt|engine-bridge\\.js).*)",
+      "source": "/((?!api/|assets/|robots\\.txt|sitemap\\.xml|site\\.webmanifest|favicon\\.svg|og-image\\.png|llms\\.txt|engine-bridge\\.js|googled07510a95c3ca3c0\\.html).*)",
       "destination": "/index.html"
     }
   ]
