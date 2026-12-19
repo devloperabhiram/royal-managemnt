@@ -76,6 +76,26 @@ function parseCookies(cookieHeader?: string): Record<string, string> {
   return out;
 }
 
+const AUTH_CACHE_TTL_MS = 5_000;
+const MAX_AUTH_CACHE = 25_000;
+const authUserCache = new Map<number, { user: AuthUser; hotelStatus: string | null; cachedAt: number }>();
+
+export function invalidateAuthUserCache(userId?: number, hotelId?: string) {
+  if (userId !== undefined) {
+    authUserCache.delete(userId);
+    return;
+  }
+  if (hotelId !== undefined) {
+    for (const [uid, entry] of authUserCache.entries()) {
+      if (entry.user.hotel_id === hotelId) {
+        authUserCache.delete(uid);
+      }
+    }
+    return;
+  }
+  authUserCache.clear();
+}
+
 export function requireAuth(req: Request, res: Response, next: NextFunction) {
   const cookies = parseCookies(req.headers.cookie);
   const bearer = req.headers.authorization?.startsWith('Bearer ')
@@ -94,22 +114,42 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
     return;
   }
 
-  const user = db
-    .prepare(
-      `SELECT u.id, u.firebase_uid, u.email, u.full_name, u.initials, u.role, u.role_label,
-              u.department, u.hotel_id, h.hotel_name, u.status, u.email_verified, u.session_version
-       FROM users u
-       LEFT JOIN hotels h ON h.id = u.hotel_id
-       WHERE u.id = ?`
-    )
-    .get(decoded.userId) as AuthUser | undefined;
+  const now = Date.now();
+  let cached = authUserCache.get(decoded.userId);
+  if (!cached || now - cached.cachedAt >= AUTH_CACHE_TTL_MS) {
+    const row = db
+      .prepare(
+        `SELECT u.id, u.firebase_uid, u.email, u.full_name, u.initials, u.role, u.role_label,
+                u.department, u.hotel_id, h.hotel_name, h.status as hotel_status,
+                u.status, u.email_verified, u.session_version
+         FROM users u
+         LEFT JOIN hotels h ON h.id = u.hotel_id
+         WHERE u.id = ?`
+      )
+      .get(decoded.userId) as (AuthUser & { hotel_status?: string | null }) | undefined;
 
+    if (!row) {
+      res.status(401).json({ error: 'Account is inactive, suspended, or not found' });
+      return;
+    }
+
+    const { hotel_status, ...userOnly } = row;
+    if (authUserCache.size >= MAX_AUTH_CACHE) {
+      const oldestUid = authUserCache.keys().next().value;
+      if (oldestUid !== undefined) authUserCache.delete(oldestUid);
+    }
+    cached = { user: userOnly, hotelStatus: hotel_status ?? null, cachedAt: now };
+    authUserCache.set(decoded.userId, cached);
+  }
+
+  const user = cached.user;
   if (!user || user.status !== 'active') {
     res.status(401).json({ error: 'Account is inactive, suspended, or not found' });
     return;
   }
 
   if (decoded.sv !== undefined && user.session_version !== undefined && decoded.sv !== user.session_version) {
+    authUserCache.delete(decoded.userId);
     res.status(401).json({ error: 'Session revoked by administrator. Please sign in again.' });
     return;
   }
@@ -117,13 +157,14 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
   if (user.hotel_id) {
     const subVerdict = evaluateAndEnforceHotelSubscription(user.hotel_id);
     if (subVerdict?.autoDeactivate) {
+      invalidateAuthUserCache(undefined, user.hotel_id);
       res.status(403).json({
         error: 'Subscription expired after 1-day grace bonus. Portal has been auto-deactivated — contact Super Admin to renew.',
       });
       return;
     }
-    const hotel = db.prepare('SELECT status FROM hotels WHERE id = ?').get(user.hotel_id) as { status: string } | undefined;
-    if (!hotel || hotel.status !== 'active') {
+    const hotelStatus = subVerdict?.hotelStatus ?? cached.hotelStatus;
+    if (hotelStatus !== 'active') {
       res.status(403).json({ error: 'This hotel property is currently suspended or inactive' });
       return;
     }

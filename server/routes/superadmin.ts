@@ -1,9 +1,9 @@
 import { Router } from 'express';
 import { db, logAudit } from '../db/client.ts';
-import { requireAuth, requirePlatformAccess } from '../middleware/auth.ts';
+import { requireAuth, requirePlatformAccess, invalidateAuthUserCache } from '../middleware/auth.ts';
 import { sendEmailViaResend, triggerN8nAutomation } from '../services/integrations.ts';
 import { syncFirebaseUserStatus } from '../services/firebaseAdmin.ts';
-import { evaluateAndEnforceHotelSubscription } from '../services/subscriptionGuard.ts';
+import { evaluateAndEnforceHotelSubscription, invalidateSubscriptionCache } from '../services/subscriptionGuard.ts';
 
 export const superadminRouter = Router();
 superadminRouter.use(requireAuth);
@@ -13,25 +13,63 @@ function csvCell(v: unknown): string {
   return /[",\n\r]/.test(s) ? `"${s}"` : s;
 }
 
-// --- 01. SUPER ADMIN DASHBOARD (ZERO FAKE DATA) ---
-superadminRouter.get('/dashboard', requirePlatformAccess('sa-dashboard', 'view'), (_req, res) => {
+// --- 01. SUPER ADMIN DASHBOARD (ZERO FAKE DATA, INDEX-BOUNDED FOR 100K+ SCALE) ---
+superadminRouter.get('/dashboard', requirePlatformAccess('sa-dashboard', 'view'), (req, res) => {
+  const limit = Math.min(500, Math.max(10, Number(req.query.limit || 250)));
+
   const hotels = db
     .prepare(
-      `SELECT h.*,
-        (SELECT COUNT(*) FROM rooms r WHERE r.hotel_id = h.id) as room_count,
-        (SELECT COUNT(*) FROM users u WHERE u.hotel_id = h.id) as user_count,
-        (SELECT COUNT(*) FROM reservations res WHERE res.hotel_id = h.id) as booking_count,
-        (SELECT COALESCE(SUM(t.amount),0) FROM transactions t WHERE t.hotel_id = h.id AND t.tx_type = 'Receipt') as gtv_revenue
-       FROM hotels h ORDER BY h.created_at DESC`
+      `WITH page_hotels AS (
+         SELECT * FROM hotels ORDER BY created_at DESC LIMIT ?
+       )
+       SELECT ph.*,
+         COALESCE(r.c, 0) as room_count,
+         COALESCE(u.c, 0) as user_count,
+         COALESCE(res.c, 0) as booking_count,
+         COALESCE(tx.s, 0) as gtv_revenue
+       FROM page_hotels ph
+       LEFT JOIN (SELECT hotel_id, COUNT(*) as c FROM rooms GROUP BY hotel_id) r ON r.hotel_id = ph.id
+       LEFT JOIN (SELECT hotel_id, COUNT(*) as c FROM users GROUP BY hotel_id) u ON u.hotel_id = ph.id
+       LEFT JOIN (SELECT hotel_id, COUNT(*) as c FROM reservations GROUP BY hotel_id) res ON res.hotel_id = ph.id
+       LEFT JOIN (SELECT hotel_id, SUM(amount) as s FROM transactions WHERE tx_type = 'Receipt' GROUP BY hotel_id) tx ON tx.hotel_id = ph.id
+       ORDER BY ph.created_at DESC`
     )
-    .all() as Array<Record<string, unknown>>;
+    .all(limit) as Array<Record<string, unknown>>;
+
+  const hotelCounts = db
+    .prepare(
+      `SELECT
+         COUNT(*) as totalProperties,
+         COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) as activeProperties,
+         COALESCE(SUM(CASE WHEN status = 'inactive' THEN 1 ELSE 0 END), 0) as inactiveProperties,
+         COALESCE(SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END), 0) as suspendedProperties,
+         COALESCE(SUM(CASE WHEN approval_status = 'Pending' THEN 1 ELSE 0 END), 0) as pendingApprovals
+       FROM hotels`
+    )
+    .get() as {
+      totalProperties: number;
+      activeProperties: number;
+      inactiveProperties: number;
+      suspendedProperties: number;
+      pendingApprovals: number;
+    };
 
   const users = db
     .prepare(
       `SELECT u.id, u.email, u.full_name, u.initials, u.role, u.role_label, u.department, u.hotel_id, h.hotel_name, u.status, u.email_verified, u.created_at
-       FROM users u LEFT JOIN hotels h ON h.id = u.hotel_id ORDER BY u.id DESC`
+       FROM users u LEFT JOIN hotels h ON h.id = u.hotel_id ORDER BY u.id DESC LIMIT ?`
     )
-    .all() as Array<Record<string, unknown>>;
+    .all(limit) as Array<Record<string, unknown>>;
+
+  const userCounts = db
+    .prepare(
+      `SELECT
+         COUNT(*) as totalUsers,
+         COALESCE(SUM(CASE WHEN role = 'owner' THEN 1 ELSE 0 END), 0) as totalOwners,
+         COALESCE(SUM(CASE WHEN role IN ('admin', 'platform_team') THEN 1 ELSE 0 END), 0) as totalAdmins
+       FROM users`
+    )
+    .get() as { totalUsers: number; totalOwners: number; totalAdmins: number };
 
   const today = new Date().toISOString().slice(0, 10);
   const month = today.slice(0, 7);
@@ -48,16 +86,16 @@ superadminRouter.get('/dashboard', requirePlatformAccess('sa-dashboard', 'view')
 
   res.json({
     kpis: {
-      totalProperties: hotels.length,
-      activeProperties: hotels.filter(h => h.status === 'active').length,
-      inactiveProperties: hotels.filter(h => h.status === 'inactive').length,
-      suspendedProperties: hotels.filter(h => h.status === 'suspended').length,
-      pendingApprovals: hotels.filter(h => h.approval_status === 'Pending').length,
-      totalOwners: users.filter(u => u.role === 'owner').length,
-      totalAdmins: users.filter(u => u.role === 'admin' || u.role === 'platform_team').length,
-      totalUsers: users.length,
-      activeSubscriptions: hotels.filter(h => h.status === 'active').length,
-      expiredSubscriptions: hotels.filter(h => h.status !== 'active').length,
+      totalProperties: hotelCounts.totalProperties,
+      activeProperties: hotelCounts.activeProperties,
+      inactiveProperties: hotelCounts.inactiveProperties,
+      suspendedProperties: hotelCounts.suspendedProperties,
+      pendingApprovals: hotelCounts.pendingApprovals,
+      totalOwners: userCounts.totalOwners,
+      totalAdmins: userCounts.totalAdmins,
+      totalUsers: userCounts.totalUsers,
+      activeSubscriptions: hotelCounts.activeProperties,
+      expiredSubscriptions: Math.max(0, hotelCounts.totalProperties - hotelCounts.activeProperties),
       monthlyRevenue: saasRevMonth,
       yearlyRevenue: saasRevYear,
       pendingPaymentsAmount: pendingInvoices.s,
@@ -74,27 +112,40 @@ superadminRouter.get('/dashboard', requirePlatformAccess('sa-dashboard', 'view')
 });
 
 // --- 02 & 03. PROPERTY LIST, APPROVAL, LIFECYCLE, TRANSFER & WHITE-LABEL ---
-superadminRouter.get('/properties', requirePlatformAccess('sa-properties', 'view'), (_req, res) => {
+superadminRouter.get('/properties', requirePlatformAccess('sa-properties', 'view'), (req, res) => {
+  const limit = Math.min(500, Math.max(10, Number(req.query.limit || 250)));
+  const offset = Math.max(0, Number(req.query.offset || 0));
   const hotels = db
     .prepare(
-      `SELECT h.*,
-        (SELECT COUNT(*) FROM rooms r WHERE r.hotel_id = h.id) as room_count,
-        (SELECT COUNT(*) FROM users u WHERE u.hotel_id = h.id) as user_count,
-        (SELECT COUNT(*) FROM reservations res WHERE res.hotel_id = h.id) as booking_count
-       FROM hotels h ORDER BY h.created_at DESC`
+      `WITH page_hotels AS (
+         SELECT * FROM hotels ORDER BY created_at DESC LIMIT ? OFFSET ?
+       )
+       SELECT ph.*,
+         COALESCE(r.c, 0) as room_count,
+         COALESCE(u.c, 0) as user_count,
+         COALESCE(res.c, 0) as booking_count
+       FROM page_hotels ph
+       LEFT JOIN (SELECT hotel_id, COUNT(*) as c FROM rooms GROUP BY hotel_id) r ON r.hotel_id = ph.id
+       LEFT JOIN (SELECT hotel_id, COUNT(*) as c FROM users GROUP BY hotel_id) u ON u.hotel_id = ph.id
+       LEFT JOIN (SELECT hotel_id, COUNT(*) as c FROM reservations GROUP BY hotel_id) res ON res.hotel_id = ph.id
+       ORDER BY ph.created_at DESC`
     )
-    .all();
-  res.json({ hotels });
+    .all(limit, offset);
+  const total = (db.prepare('SELECT COUNT(*) as c FROM hotels').get() as { c: number }).c;
+  res.json({ hotels, total });
 });
 
-superadminRouter.get('/users', requirePlatformAccess('sa-owners', 'view'), (_req, res) => {
+superadminRouter.get('/users', requirePlatformAccess('sa-owners', 'view'), (req, res) => {
+  const limit = Math.min(500, Math.max(10, Number(req.query.limit || 250)));
+  const offset = Math.max(0, Number(req.query.offset || 0));
   const users = db
     .prepare(
       `SELECT u.id, u.email, u.full_name, u.initials, u.role, u.role_label, u.department, u.hotel_id, h.hotel_name, u.status, u.email_verified, u.created_at
-       FROM users u LEFT JOIN hotels h ON h.id = u.hotel_id ORDER BY u.id DESC`
+       FROM users u LEFT JOIN hotels h ON h.id = u.hotel_id ORDER BY u.id DESC LIMIT ? OFFSET ?`
     )
-    .all();
-  res.json({ users });
+    .all(limit, offset);
+  const total = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
+  res.json({ users, total });
 });
 
 superadminRouter.patch('/properties/:id/lifecycle', requirePlatformAccess('sa-approvals', 'approve'), (req, res) => {
@@ -132,6 +183,8 @@ superadminRouter.patch('/properties/:id/lifecycle', requirePlatformAccess('sa-ap
     id
   );
 
+  invalidateSubscriptionCache(id);
+  invalidateAuthUserCache(undefined, id);
   logAudit(id, 'superadmin', 'lifecycle', `Property Lifecycle Updated: ${existing.hotel_name}`, JSON.stringify(b), req.user!.full_name, req.user!.role_label);
   res.json({ hotel: db.prepare('SELECT * FROM hotels WHERE id = ?').get(id) });
 });
@@ -686,6 +739,7 @@ superadminRouter.post('/users/:id/force-logout', requirePlatformAccess('sa-secur
   const id = Number(req.params.id);
   if (id === req.user!.id) { res.status(400).json({ error: 'Cannot force-logout your own active session.' }); return; }
   db.prepare("UPDATE users SET session_version = COALESCE(session_version, 1) + 1, updated_at = datetime('now') WHERE id = ?").run(id);
+  invalidateAuthUserCache(id);
   logAudit(null, 'security', 'force_logout', `Session Revoked for User #${id}`, 'Incremented session_version', req.user!.full_name, req.user!.role_label);
   res.json({ ok: true });
 });
@@ -751,6 +805,8 @@ superadminRouter.post('/properties/:id/subscription-update', requirePlatformAcce
 
   // Reactivate suspended tenant accounts & Firebase status
   db.prepare("UPDATE users SET status = 'active' WHERE hotel_id = ?").run(hotel.id);
+  invalidateSubscriptionCache(hotel.id);
+  invalidateAuthUserCache(undefined, hotel.id);
   const tenantUsers = db.prepare('SELECT firebase_uid, email, role FROM users WHERE hotel_id = ?').all(hotel.id) as Array<{
     firebase_uid: string | null; email: string; role: string;
   }>;

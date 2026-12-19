@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { db, logAudit } from '../db/client.ts';
 import { hashPassword, makeInitials } from '../db/seed.ts';
-import { requireAuth, resolveHotelId, signToken, type AuthUser, type UserRole } from '../middleware/auth.ts';
+import { requireAuth, resolveHotelId, signToken, invalidateAuthUserCache, type AuthUser, type UserRole } from '../middleware/auth.ts';
 import { evaluateAndEnforceHotelSubscription } from '../services/subscriptionGuard.ts';
 import {
   generateEmailVerificationLink,
@@ -377,6 +377,7 @@ authRouter.patch('/profile/details', requireAuth, async (req, res) => {
   const nextName = (full_name || '').trim() || userRow.full_name;
   db.prepare("UPDATE users SET full_name = ?, initials = ?, phone = COALESCE(?, phone), updated_at = datetime('now') WHERE id = ?")
     .run(nextName, makeInitials(nextName), phone ?? null, userRow.id);
+  invalidateAuthUserCache(userRow.id);
 
   await provisionFirebaseAccount({
     email: userRow.email,
@@ -483,6 +484,7 @@ authRouter.get('/confirm-email-change', async (req, res) => {
   }
   db.prepare("UPDATE users SET email = ?, email_verified = 1, updated_at = datetime('now') WHERE id = ?")
     .run(pending.new_email, pending.user_id);
+  invalidateAuthUserCache(pending.user_id);
   db.prepare('DELETE FROM pending_email_changes WHERE token = ?').run(token);
 
   const u = db.prepare('SELECT * FROM users WHERE id = ?').get(pending.user_id) as {

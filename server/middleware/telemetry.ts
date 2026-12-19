@@ -14,6 +14,90 @@ export interface RequestTrace {
 const traceBuffer: RequestTrace[] = [];
 const endpointMetrics = new Map<string, { hits: number; errors: number; totalMs: number }>();
 const ipRateBuckets = new Map<string, { count: number; windowStart: number }>();
+const loginRateBuckets = new Map<string, { count: number; windowStart: number }>();
+const quotaBuffer = new Map<string, number>();
+
+const MAX_RATE_BUCKETS = 25_000;
+const GATEWAY_CACHE_TTL_MS = 10_000;
+const LOGIN_RPM_LIMIT = Math.max(10, Number(process.env.LOGIN_RPM_LIMIT || 60));
+
+let gatewayRulesCachedAt = 0;
+let cachedBlockedIps = new Set<string>();
+let cachedGlobalRpmLimit = 0;
+
+export function invalidateGatewayRulesCache() {
+  gatewayRulesCachedAt = 0;
+}
+
+function getGatewayRulesCached() {
+  const now = Date.now();
+  if (now - gatewayRulesCachedAt < GATEWAY_CACHE_TTL_MS) {
+    return { blockedIps: cachedBlockedIps, globalRpm: cachedGlobalRpmLimit };
+  }
+  try {
+    const blocks = db
+      .prepare("SELECT pattern FROM dev_gateway_rules WHERE rule_type = 'IP_BLOCK' AND enabled = 1")
+      .all() as Array<{ pattern: string }>;
+    const rateRule = db
+      .prepare("SELECT limit_rpm FROM dev_gateway_rules WHERE rule_type = 'RATE_LIMIT' AND enabled = 1 ORDER BY id DESC LIMIT 1")
+      .get() as { limit_rpm: number } | undefined;
+
+    cachedBlockedIps = new Set(blocks.map(b => b.pattern));
+    cachedGlobalRpmLimit = rateRule && rateRule.limit_rpm > 0 ? rateRule.limit_rpm : 0;
+    gatewayRulesCachedAt = now;
+  } catch {
+    /* pre-init */
+  }
+  return { blockedIps: cachedBlockedIps, globalRpm: cachedGlobalRpmLimit };
+}
+
+function checkRateBucket(
+  buckets: Map<string, { count: number; windowStart: number }>,
+  key: string,
+  limitPerMin: number,
+  now: number
+): boolean {
+  const existing = buckets.get(key);
+  if (!existing || now - existing.windowStart > 60_000) {
+    if (!existing && buckets.size >= MAX_RATE_BUCKETS) {
+      // Evict stale buckets first, then oldest
+      for (const [k, v] of buckets.entries()) {
+        if (now - v.windowStart > 60_000) buckets.delete(k);
+        if (buckets.size < MAX_RATE_BUCKETS * 0.85) break;
+      }
+      if (buckets.size >= MAX_RATE_BUCKETS) {
+        const firstKey = buckets.keys().next().value;
+        if (firstKey) buckets.delete(firstKey);
+      }
+    }
+    buckets.set(key, { count: 1, windowStart: now });
+    return true;
+  }
+  existing.count += 1;
+  return existing.count <= limitPerMin;
+}
+
+export function flushTelemetryBuffers() {
+  if (quotaBuffer.size === 0) return;
+  const entries = Array.from(quotaBuffer.entries());
+  quotaBuffer.clear();
+  try {
+    db.exec('BEGIN IMMEDIATE;');
+    const insStmt = db.prepare('INSERT OR IGNORE INTO saas_tenant_quotas (hotel_id) VALUES (?)');
+    const updStmt = db.prepare('UPDATE saas_tenant_quotas SET api_requests_used = api_requests_used + ? WHERE hotel_id = ?');
+    for (const [hotelId, hits] of entries) {
+      insStmt.run(hotelId);
+      updStmt.run(hits, hotelId);
+    }
+    db.exec('COMMIT;');
+  } catch {
+    try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
+  }
+}
+
+setInterval(() => {
+  flushTelemetryBuffers();
+}, 5_000).unref();
 
 export function getTelemetrySnapshot() {
   const routes = Array.from(endpointMetrics.entries()).map(([route, m]) => ({
@@ -23,18 +107,21 @@ export function getTelemetrySnapshot() {
     avgMs: m.hits > 0 ? Math.round((m.totalMs / m.hits) * 100) / 100 : 0,
   }));
   return {
-    recentTraces: traceBuffer.slice(0, 80),
+    recentTraces: traceBuffer.slice(-80).reverse(),
     routeStats: routes.sort((a, b) => b.hits - a.hits).slice(0, 40),
-    cacheBuckets: { ipRateBuckets: ipRateBuckets.size, traceEntries: traceBuffer.length },
+    cacheBuckets: { ipRateBuckets: ipRateBuckets.size, loginRateBuckets: loginRateBuckets.size, traceEntries: traceBuffer.length },
   };
 }
 
 export function purgeRuntimeCaches() {
   const clearedTraces = traceBuffer.length;
-  const clearedBuckets = ipRateBuckets.size;
+  const clearedBuckets = ipRateBuckets.size + loginRateBuckets.size;
   traceBuffer.length = 0;
   ipRateBuckets.clear();
+  loginRateBuckets.clear();
   endpointMetrics.clear();
+  invalidateGatewayRulesCache();
+  flushTelemetryBuffers();
   return { clearedTraces, clearedBuckets, purgedAt: new Date().toISOString() };
 }
 
@@ -44,35 +131,28 @@ export function gatewayTelemetryMiddleware(req: Request, res: Response, next: Ne
     return;
   }
 
-  const clientIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'localhost');
+  const rawFwd = String(req.headers['x-forwarded-for'] || req.ip || req.socket.remoteAddress || 'localhost');
+  const clientIp = rawFwd.split(',')[0].trim() || 'localhost';
+  const now = Date.now();
 
-  // Enforce IP blocklist & rate-limit gateway rules
-  try {
-    const blocked = db
-      .prepare("SELECT id FROM dev_gateway_rules WHERE rule_type = 'IP_BLOCK' AND enabled = 1 AND pattern = ?")
-      .get(clientIp);
-    if (blocked) {
-      res.status(403).json({ error: 'Request blocked by API Gateway IP policy.' });
+  // Enforce IP blocklist & rate-limit gateway rules using cached snapshots
+  const { blockedIps, globalRpm } = getGatewayRulesCached();
+  if (blockedIps.has(clientIp)) {
+    res.status(403).json({ error: 'Request blocked by API Gateway IP policy.' });
+    return;
+  }
+
+  if (globalRpm > 0 && !checkRateBucket(ipRateBuckets, clientIp, globalRpm, now)) {
+    res.status(429).json({ error: 'API Gateway rate limit exceeded.' });
+    return;
+  }
+
+  if (req.method === 'POST' && req.path === '/api/auth/login') {
+    if (!checkRateBucket(loginRateBuckets, clientIp, LOGIN_RPM_LIMIT, now)) {
+      res.status(429).json({ error: 'Too many authentication attempts from this IP. Please retry in a minute.' });
       return;
     }
-
-    const rateRule = db
-      .prepare("SELECT limit_rpm FROM dev_gateway_rules WHERE rule_type = 'RATE_LIMIT' AND enabled = 1 ORDER BY id DESC LIMIT 1")
-      .get() as { limit_rpm: number } | undefined;
-    if (rateRule && rateRule.limit_rpm > 0) {
-      const now = Date.now();
-      const bucket = ipRateBuckets.get(clientIp);
-      if (!bucket || now - bucket.windowStart > 60_000) {
-        ipRateBuckets.set(clientIp, { count: 1, windowStart: now });
-      } else {
-        bucket.count += 1;
-        if (bucket.count > rateRule.limit_rpm) {
-          res.status(429).json({ error: 'API Gateway rate limit exceeded.' });
-          return;
-        }
-      }
-    }
-  } catch { /* ignore pre-init */ }
+  }
 
   const started = performance.now();
   res.on('finish', () => {
@@ -84,7 +164,7 @@ export function gatewayTelemetryMiddleware(req: Request, res: Response, next: Ne
     prev.totalMs += ms;
     endpointMetrics.set(key, prev);
 
-    traceBuffer.unshift({
+    traceBuffer.push({
       id: `TRC-${Date.now().toString(36).slice(-5)}-${Math.random().toString(36).slice(2, 5)}`,
       method: req.method,
       path: req.path,
@@ -93,15 +173,14 @@ export function gatewayTelemetryMiddleware(req: Request, res: Response, next: Ne
       ip: clientIp,
       at: new Date().toISOString(),
     });
-    if (traceBuffer.length > 150) traceBuffer.length = 150;
+    if (traceBuffer.length > 300) {
+      traceBuffer.splice(0, traceBuffer.length - 150);
+    }
 
-    // Increment tenant API request metering if scoped
+    // Buffer tenant API request metering and flush every 5s in batched SQLite txn
     const hId = req.user?.hotel_id || (req.headers['x-hotel-id'] as string);
     if (hId) {
-      try {
-        db.prepare('INSERT OR IGNORE INTO saas_tenant_quotas (hotel_id) VALUES (?)').run(hId);
-        db.prepare('UPDATE saas_tenant_quotas SET api_requests_used = api_requests_used + 1 WHERE hotel_id = ?').run(hId);
-      } catch { /* ignore */ }
+      quotaBuffer.set(hId, (quotaBuffer.get(hId) || 0) + 1);
     }
   });
 

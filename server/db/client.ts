@@ -4,14 +4,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { SCHEMA_SQL } from './schema.ts';
 
-const DATA_DIR = process.env.VERCEL
-  ? path.join(os.tmpdir(), 'grand_royale_pms')
-  : path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.DB_PATH_OVERRIDE
+  ? path.dirname(path.resolve(process.env.DB_PATH_OVERRIDE))
+  : process.env.VERCEL
+    ? path.join(os.tmpdir(), 'grand_royale_pms')
+    : path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-const DB_PATH = path.join(DATA_DIR, 'grand_royale_pms.sqlite');
+const DB_PATH = process.env.DB_PATH_OVERRIDE
+  ? path.resolve(process.env.DB_PATH_OVERRIDE)
+  : path.join(DATA_DIR, 'grand_royale_pms.sqlite');
 
 export let db = new DatabaseSync(DB_PATH);
 
@@ -109,6 +113,61 @@ function migrateUsersRoleConstraint() {
   }
 }
 
+const SCALE_INDEXES = [
+  'CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)',
+  'CREATE INDEX IF NOT EXISTS idx_users_hotel_status ON users(hotel_id, status)',
+  'CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)',
+  'CREATE INDEX IF NOT EXISTS idx_hotels_status_created ON hotels(status, created_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_hotels_sub_exp ON hotels(status, subscription_expires_at)',
+  'CREATE INDEX IF NOT EXISTS idx_rooms_hotel_num ON rooms(hotel_id, number)',
+  'CREATE INDEX IF NOT EXISTS idx_rooms_hotel_status ON rooms(hotel_id, status)',
+  'CREATE INDEX IF NOT EXISTS idx_guests_hotel_spend ON guests(hotel_id, total_spend DESC, id DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_guests_hotel_phone ON guests(hotel_id, phone)',
+  'CREATE INDEX IF NOT EXISTS idx_guests_hotel_name ON guests(hotel_id, full_name)',
+  'CREATE INDEX IF NOT EXISTS idx_guests_hotel_tier ON guests(hotel_id, loyalty_tier)',
+  'CREATE INDEX IF NOT EXISTS idx_res_hotel_checkin ON reservations(hotel_id, checkin_date DESC, created_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_res_hotel_status ON reservations(hotel_id, status)',
+  'CREATE INDEX IF NOT EXISTS idx_res_overlap ON reservations(hotel_id, room_number, status, checkin_date, checkout_date)',
+  'CREATE INDEX IF NOT EXISTS idx_res_guest ON reservations(hotel_id, guest_id)',
+  'CREATE INDEX IF NOT EXISTS idx_folios_res ON folios(reservation_id)',
+  'CREATE INDEX IF NOT EXISTS idx_folios_hotel_guest ON folios(hotel_id, guest_id)',
+  'CREATE INDEX IF NOT EXISTS idx_folio_items_folio ON folio_items(folio_id)',
+  'CREATE INDEX IF NOT EXISTS idx_tx_hotel_type ON transactions(hotel_id, tx_type)',
+  'CREATE INDEX IF NOT EXISTS idx_audit_hotel_id ON audit_logs(hotel_id, id DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_notif_hotel_id ON notifications(hotel_id, id DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_sub_hist_hotel ON saas_subscription_history(hotel_id, id DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_login_hist_user ON user_login_history(user_id, id DESC)',
+];
+
+function applyHighScalePragmas() {
+  const pragmas = [
+    'PRAGMA journal_mode = WAL;',
+    'PRAGMA synchronous = NORMAL;',
+    'PRAGMA busy_timeout = 10000;',
+    'PRAGMA cache_size = -64000;',
+    'PRAGMA temp_store = MEMORY;',
+    'PRAGMA mmap_size = 268435456;',
+    'PRAGMA foreign_keys = ON;',
+  ];
+  for (const p of pragmas) {
+    try {
+      db.exec(p);
+    } catch {
+      /* ignore unsupported pragma in constrained FS */
+    }
+  }
+}
+
+function createScaleIndexes() {
+  for (const idxSql of SCALE_INDEXES) {
+    try {
+      db.exec(idxSql);
+    } catch {
+      /* ignore if optional table absent */
+    }
+  }
+}
+
 export function initDatabase() {
   // Check if upgrading from legacy non-SaaS schema (no hotels table)
   const hasHotels = db
@@ -124,9 +183,11 @@ export function initDatabase() {
     db = new DatabaseSync(DB_PATH);
   }
 
+  applyHighScalePragmas();
   db.exec(SCHEMA_SQL);
   runColumnMigrations();
   migrateUsersRoleConstraint();
+  createScaleIndexes();
   db.prepare('INSERT OR IGNORE INTO saas_global_settings (id) VALUES (1)').run();
 }
 

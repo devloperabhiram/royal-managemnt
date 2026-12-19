@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { db, logAudit } from '../db/client.ts';
 import { hashPassword, makeInitials, provisionCleanRoomsForHotel } from '../db/seed.ts';
-import { requireAuth, requirePlatformAccess, requireRoles, type UserRole } from '../middleware/auth.ts';
+import { requireAuth, requirePlatformAccess, requireRoles, invalidateAuthUserCache, type UserRole } from '../middleware/auth.ts';
+import { invalidateSubscriptionCache } from '../services/subscriptionGuard.ts';
 import {
   generateEmailVerificationLink,
   isFirebaseAdminConfigured,
@@ -241,6 +242,8 @@ saasRouter.patch('/superadmin/hotels/:id', requirePlatformAccess('sa-properties'
     );
 
     const updated = db.prepare('SELECT * FROM hotels WHERE id = ?').get(id) as typeof existing;
+    invalidateSubscriptionCache(id);
+    invalidateAuthUserCache(undefined, id);
     await syncHotelDocToFirebase(updated);
     logAudit(id, 'superadmin', 'update_hotel', `Hotel Updated: ${updated.hotel_name}`, `Status: ${updated.status}, Verified: ${Boolean(updated.verified)}`, req.user!.full_name, req.user!.role_label);
     res.json({ hotel: updated });
@@ -261,6 +264,8 @@ saasRouter.delete('/superadmin/hotels/:id', requirePlatformAccess('sa-properties
       await removeFirebaseAccount(u.firebase_uid, u.email);
     }
     db.prepare('DELETE FROM hotels WHERE id = ?').run(id);
+    invalidateSubscriptionCache(id);
+    invalidateAuthUserCache(undefined, id);
     logAudit(null, 'superadmin', 'delete_hotel', `Hotel Deleted: ${id}`, 'Removed tenant and associated accounts', req.user!.full_name, req.user!.role_label);
     res.json({ ok: true });
   } catch (err) {
@@ -448,6 +453,7 @@ saasRouter.patch('/superadmin/users/:id', requirePlatformAccess('sa-owners', 'ed
       emailVerified: Boolean(nextVerified),
     });
 
+    invalidateAuthUserCache(id);
     logAudit(nextHotelId, 'superadmin', 'update_user', `Account Updated: ${existing.email}`, `Role: ${nextRole}, Status: ${nextStatus}`, req.user!.full_name, req.user!.role_label);
 
     const updated = db
@@ -476,6 +482,7 @@ saasRouter.delete('/superadmin/users/:id', requirePlatformAccess('sa-owners', 'd
     }
     await removeFirebaseAccount(existing.firebase_uid, existing.email);
     db.prepare('DELETE FROM users WHERE id = ?').run(id);
+    invalidateAuthUserCache(id);
     res.json({ ok: true });
   } catch (err) {
     console.error('Delete user error:', err);

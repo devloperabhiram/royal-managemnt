@@ -7,26 +7,30 @@ guestsRouter.use(requireAuth);
 
 guestsRouter.get('/', (req, res) => {
   const hotelId = resolveHotelId(req);
-  if (!hotelId) { res.json({ guests: [] }); return; }
+  if (!hotelId) { res.json({ guests: [], total: 0 }); return; }
 
   const q = ((req.query.q as string) || '').trim();
   const tier = ((req.query.tier as string) || '').trim();
+  const limit = Math.min(500, Math.max(1, Number(req.query.limit || 200)));
+  const offset = Math.max(0, Number(req.query.offset || 0));
 
-  let sql = 'SELECT * FROM guests WHERE hotel_id = ?';
+  let where = 'WHERE hotel_id = ?';
   const params: (string | number)[] = [hotelId];
   if (q) {
-    sql += ' AND (full_name LIKE ? OR phone LIKE ? OR email LIKE ? OR city LIKE ?)';
+    where += ' AND (full_name LIKE ? OR phone LIKE ? OR email LIKE ? OR city LIKE ?)';
     const like = `%${q}%`;
     params.push(like, like, like, like);
   }
   if (tier && tier !== 'All') {
-    sql += ' AND loyalty_tier = ?';
+    where += ' AND loyalty_tier = ?';
     params.push(tier);
   }
-  sql += ' ORDER BY total_spend DESC, id DESC';
 
-  const guests = db.prepare(sql).all(...params);
-  res.json({ guests });
+  const countSql = 'SELECT COUNT(*) as c FROM guests ' + where;
+  const rowsSql = 'SELECT * FROM guests ' + where + ' ORDER BY total_spend DESC, id DESC LIMIT ? OFFSET ?';
+  const totalRow = db.prepare(countSql).get(...params) as { c: number };
+  const guests = db.prepare(rowsSql).all(...params, limit, offset);
+  res.json({ guests, total: totalRow.c, limit, offset });
 });
 
 guestsRouter.get('/:id', (req, res) => {

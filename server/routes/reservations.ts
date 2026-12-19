@@ -30,29 +30,34 @@ function hasOverlap(hotelId: string, roomNumber: string, checkin: string, checko
 
 reservationsRouter.get('/', (req, res) => {
   const hotelId = resolveHotelId(req);
-  if (!hotelId) { res.json({ reservations: [] }); return; }
+  if (!hotelId) { res.json({ reservations: [], total: 0 }); return; }
 
   const status = (req.query.status as string) || '';
   const q = ((req.query.q as string) || '').trim();
+  const limit = Math.min(500, Math.max(1, Number(req.query.limit || 200)));
+  const offset = Math.max(0, Number(req.query.offset || 0));
 
-  let sql = `
-    SELECT r.*, f.id as folio_id, f.folio_no, f.status as folio_status,
-      COALESCE((SELECT SUM(fi.amount + fi.gst_amount) FROM folio_items fi WHERE fi.folio_id = f.id), r.nightly_rate * r.nights) as gross_total
-    FROM reservations r
-    LEFT JOIN folios f ON f.reservation_id = r.id
-    WHERE r.hotel_id = ?
-  `;
-  const params: string[] = [hotelId];
-  if (status && status !== 'All') { sql += ' AND r.status = ?'; params.push(status); }
+  let where = 'WHERE r.hotel_id = ?';
+  const params: (string | number)[] = [hotelId];
+  if (status && status !== 'All') { where += ' AND r.status = ?'; params.push(status); }
   if (q) {
-    sql += ' AND (r.id LIKE ? OR r.guest_name LIKE ? OR r.room_number LIKE ? OR r.guest_phone LIKE ?)';
+    where += ' AND (r.id LIKE ? OR r.guest_name LIKE ? OR r.room_number LIKE ? OR r.guest_phone LIKE ?)';
     const like = `%${q}%`;
     params.push(like, like, like, like);
   }
-  sql += ' ORDER BY r.checkin_date DESC, r.created_at DESC';
 
-  const reservations = db.prepare(sql).all(...params);
-  res.json({ reservations });
+  const countSql = 'SELECT COUNT(*) as c FROM reservations r ' + where;
+  const rowsSql =
+    'WITH paged AS (SELECT r.* FROM reservations r ' +
+    where +
+    ' ORDER BY r.checkin_date DESC, r.created_at DESC LIMIT ? OFFSET ?) ' +
+    'SELECT p.*, f.id as folio_id, f.folio_no, f.status as folio_status, ' +
+    'COALESCE((SELECT SUM(fi.amount + fi.gst_amount) FROM folio_items fi WHERE fi.folio_id = f.id), p.nightly_rate * p.nights) as gross_total ' +
+    'FROM paged p LEFT JOIN folios f ON f.reservation_id = p.id ORDER BY p.checkin_date DESC, p.created_at DESC';
+
+  const totalRow = db.prepare(countSql).get(...params) as { c: number };
+  const reservations = db.prepare(rowsSql).all(...params, limit, offset);
+  res.json({ reservations, total: totalRow.c, limit, offset });
 });
 
 reservationsRouter.get('/availability', (req, res) => {
