@@ -33,13 +33,18 @@ adminRouter.post('/staff', requireRoles('owner', 'gm', 'manager', 'accounts'), (
   res.status(201).json({ member });
 });
 
-adminRouter.patch('/staff/:id/attendance', (req, res) => {
+adminRouter.patch('/staff/:id/attendance', requireRoles('owner', 'gm', 'manager', 'accounts'), (req, res) => {
   const hotelId = resolveHotelId(req);
+  if (!hotelId) { res.status(400).json({ error: 'Hotel context required' }); return; }
   const { today_attendance, shift_slot } = req.body as { today_attendance?: string; shift_slot?: string };
-  db.prepare(
+  const result = db.prepare(
     'UPDATE staff SET today_attendance = COALESCE(?, today_attendance), shift_slot = COALESCE(?, shift_slot) WHERE id = ? AND hotel_id = ?'
   ).run(today_attendance ?? null, shift_slot ?? null, Number(req.params.id), hotelId);
-  const member = db.prepare('SELECT * FROM staff WHERE id = ?').get(Number(req.params.id));
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Staff record not found in your property' });
+    return;
+  }
+  const member = db.prepare('SELECT * FROM staff WHERE id = ? AND hotel_id = ?').get(Number(req.params.id), hotelId);
   res.json({ member });
 });
 

@@ -15,11 +15,13 @@ const traceBuffer: RequestTrace[] = [];
 const endpointMetrics = new Map<string, { hits: number; errors: number; totalMs: number }>();
 const ipRateBuckets = new Map<string, { count: number; windowStart: number }>();
 const loginRateBuckets = new Map<string, { count: number; windowStart: number }>();
+const resetRateBuckets = new Map<string, { count: number; windowStart: number }>();
 const quotaBuffer = new Map<string, number>();
 
 const MAX_RATE_BUCKETS = 25_000;
 const GATEWAY_CACHE_TTL_MS = 10_000;
-const LOGIN_RPM_LIMIT = Math.max(10, Number(process.env.LOGIN_RPM_LIMIT || 60));
+const LOGIN_RPM_LIMIT = Math.max(5, Number(process.env.LOGIN_RPM_LIMIT || 15));
+const RESET_RPH_LIMIT = Math.max(1, Number(process.env.RESET_RPH_LIMIT || 3));
 
 let gatewayRulesCachedAt = 0;
 let cachedBlockedIps = new Set<string>();
@@ -54,15 +56,16 @@ function getGatewayRulesCached() {
 function checkRateBucket(
   buckets: Map<string, { count: number; windowStart: number }>,
   key: string,
-  limitPerMin: number,
-  now: number
+  limitPerWindow: number,
+  now: number,
+  windowMs = 60_000
 ): boolean {
   const existing = buckets.get(key);
-  if (!existing || now - existing.windowStart > 60_000) {
+  if (!existing || now - existing.windowStart > windowMs) {
     if (!existing && buckets.size >= MAX_RATE_BUCKETS) {
       // Evict stale buckets first, then oldest
       for (const [k, v] of buckets.entries()) {
-        if (now - v.windowStart > 60_000) buckets.delete(k);
+        if (now - v.windowStart > windowMs) buckets.delete(k);
         if (buckets.size < MAX_RATE_BUCKETS * 0.85) break;
       }
       if (buckets.size >= MAX_RATE_BUCKETS) {
@@ -74,7 +77,7 @@ function checkRateBucket(
     return true;
   }
   existing.count += 1;
-  return existing.count <= limitPerMin;
+  return existing.count <= limitPerWindow;
 }
 
 export function flushTelemetryBuffers() {
@@ -115,10 +118,11 @@ export function getTelemetrySnapshot() {
 
 export function purgeRuntimeCaches() {
   const clearedTraces = traceBuffer.length;
-  const clearedBuckets = ipRateBuckets.size + loginRateBuckets.size;
+  const clearedBuckets = ipRateBuckets.size + loginRateBuckets.size + resetRateBuckets.size;
   traceBuffer.length = 0;
   ipRateBuckets.clear();
   loginRateBuckets.clear();
+  resetRateBuckets.clear();
   endpointMetrics.clear();
   invalidateGatewayRulesCache();
   flushTelemetryBuffers();
@@ -148,8 +152,20 @@ export function gatewayTelemetryMiddleware(req: Request, res: Response, next: Ne
   }
 
   if (req.method === 'POST' && req.path === '/api/auth/login') {
-    if (!checkRateBucket(loginRateBuckets, clientIp, LOGIN_RPM_LIMIT, now)) {
+    if (!checkRateBucket(loginRateBuckets, clientIp, LOGIN_RPM_LIMIT, now, 60_000)) {
       res.status(429).json({ error: 'Too many authentication attempts from this IP. Please retry in a minute.' });
+      return;
+    }
+  }
+
+  if (
+    req.method === 'POST' &&
+    (req.path === '/api/auth/forgot-password' ||
+      req.path === '/api/auth/send-verification' ||
+      req.path === '/api/auth/profile/request-email-change')
+  ) {
+    if (!checkRateBucket(resetRateBuckets, clientIp, RESET_RPH_LIMIT, now, 3_600_000)) {
+      res.status(429).json({ error: 'Too many password reset or verification requests. Please retry after an hour.' });
       return;
     }
   }

@@ -1,19 +1,19 @@
 rules_version = '2';
 
 // ============================================================================
-// Assumed Data Model & Security Architecture (Prototype - Review Before Prod)
+// Production Security Architecture & Assumed Data Model
 // ============================================================================
 //
-// Multi-Tenant Hotel SaaS Platform (Cloud Firestore Security Rules)
+// Multi-Tenant Hotel SaaS Platform (Cloud Firestore Security Rules v2)
 //
 // 1. Collection: /users/{uid}
 //    Document ID: Firebase Auth UID
 //    Required Fields:
 //      - uid: string (1..128, must equal {uid}, immutable)
-//      - email: string (valid email format, 3..254)
-//      - role: string ('super_admin' | 'developer' | 'owner' | 'gm' | 'manager' |
-//                      'front_desk' | 'housekeeping' | 'pos' | 'accounts' |
-//                      'cleaner' | 'staff')
+//      - email: string (valid email format, 3..254, immutable to non-super_admin)
+//      - role: string ('super_admin' | 'admin' | 'platform_team' | 'developer' |
+//                      'owner' | 'gm' | 'manager' | 'front_desk' |
+//                      'housekeeping' | 'pos' | 'accounts' | 'cleaner' | 'staff')
 //      - hotelId: string | null (null ONLY for platform roles; 1..128 for tenant roles)
 //      - status: string ('active' | 'suspended' | 'inactive' | 'pending_verification')
 //    Optional Fields:
@@ -124,9 +124,10 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
-    // Caller must have an existing /users/{uid} document with status == 'active'
+    // Caller must have a verified email and an existing /users/{uid} document with status == 'active'
     function isActiveUser() {
-      return userDocExists() &&
+      return isEmailVerified() &&
+             userDocExists() &&
              'status' in getUserData() &&
              getUserData().status == 'active';
     }
@@ -155,10 +156,9 @@ service cloud.firestore {
 
     function isSuperAdmin() {
       return isAuthenticated() && (
-        (isActiveUser() && (
-          ('role' in getUserData() && getUserData().role == 'super_admin') ||
-          isSuperAdminClaim()
-        )) ||
+        (isActiveUser() &&
+          'role' in getUserData() &&
+          getUserData().role == 'super_admin') ||
         (!userDocExists() &&
           isSuperAdminClaim() &&
           isEmailVerified())
@@ -227,6 +227,11 @@ service cloud.firestore {
     }
 
     function canWriteHotelSubcollection(hotelId, allowedRoles) {
+      return (isSuperAdmin() && hotelExists(hotelId)) ||
+             (isHotelOperational(hotelId) && isActiveHotelUser(hotelId) && hasAnyRole(allowedRoles));
+    }
+
+    function canDeleteHotelSubcollection(hotelId, allowedRoles) {
       return isSuperAdmin() ||
              (isHotelOperational(hotelId) && isActiveHotelUser(hotelId) && hasAnyRole(allowedRoles));
     }
@@ -236,7 +241,7 @@ service cloud.firestore {
     // ========================================================================
 
     function platformRoles() {
-      return ['super_admin', 'developer'];
+      return ['super_admin', 'admin', 'platform_team', 'developer'];
     }
 
     function tenantRoles() {
@@ -248,8 +253,9 @@ service cloud.firestore {
 
     function allRoles() {
       return [
-        'super_admin', 'developer', 'owner', 'gm', 'manager',
-        'front_desk', 'housekeeping', 'pos', 'accounts', 'cleaner', 'staff'
+        'super_admin', 'admin', 'platform_team', 'developer',
+        'owner', 'gm', 'manager', 'front_desk',
+        'housekeeping', 'pos', 'accounts', 'cleaner', 'staff'
       ];
     }
 
@@ -390,7 +396,7 @@ service cloud.firestore {
              isOptionalStrLen(data, 'displayName', 1, 120) &&
              isOptionalStrLen(data, 'fullName', 1, 120) &&
              isOptionalStrLen(data, 'full_name', 1, 120) &&
-             isOptionalStrLen(data, 'phone', 5, 30) &&
+             (!('phone' in data) || data.phone == null || data.phone == '' || isStrLen(data.phone, 5, 30)) &&
              isOptionalStrLen(data, 'department', 1, 60) &&
              isOptionalStrLen(data, 'role_label', 1, 60) &&
              isOptionalStrLen(data, 'initials', 1, 8) &&
@@ -748,7 +754,7 @@ service cloud.firestore {
              data.user_role in allRoles() &&
              (!('actorUid' in data) || (isStrLen(data.actorUid, 1, 128) && (isSuperAdmin() || data.actorUid == request.auth.uid))) &&
              isOptionalStrLen(data, 'targetId', 1, 128) &&
-             (!('createdAt' in data) || isRecentTimestamp(data.createdAt));
+             isValidTimestampsOnWrite(data);
     }
 
     function isValidPlatformLog(data) {
@@ -830,7 +836,9 @@ service cloud.firestore {
       allow create: if isAuthenticated() &&
         isValidUser(request.resource.data, uid) && (
           isSuperAdmin() ||
-          ((!('emailVerified' in request.resource.data) || request.resource.data.emailVerified == false) && (
+          ((!('emailVerified' in request.resource.data) || request.resource.data.emailVerified == false) &&
+            hasValidAssignedHotel() &&
+            isHotelOperational(myHotelId()) && (
             (uid != request.auth.uid && isActiveOwner() &&
               request.resource.data.hotelId == myHotelId() &&
               request.resource.data.role in ownerManageableRoles()) ||
@@ -846,7 +854,7 @@ service cloud.firestore {
       // Update:
       // - super_admin can update any user (uid and createdAt stay immutable)
       // - Active user can update only safe self-profile fields (role, hotelId, hotelName, status, uid, email, emailVerified locked)
-      // - Active owner/gm/manager can update users strictly within their own hotelId
+      // - Active owner/gm/manager can update users strictly within their own operational hotelId
       //   and strictly within their manageable role tier (both prior and new roles)
       allow update: if isAuthenticated() &&
         isValidUser(request.resource.data, uid) &&
@@ -857,7 +865,9 @@ service cloud.firestore {
               'uid', 'email', 'role', 'hotelId', 'hotelName',
               'status', 'emailVerified', 'createdAt', 'createdBy'
             ])) ||
-          (areImmutableFieldsUnchanged(['uid', 'emailVerified', 'createdAt', 'createdBy']) && (
+          (areImmutableFieldsUnchanged(['uid', 'email', 'emailVerified', 'createdAt', 'createdBy']) &&
+            hasValidAssignedHotel() &&
+            isHotelOperational(myHotelId()) && (
             (uid != request.auth.uid && isActiveOwner() &&
               'hotelId' in resource.data &&
               'role' in resource.data &&
@@ -884,24 +894,27 @@ service cloud.firestore {
 
       // Delete:
       // - super_admin can delete any user
-      // - Active owner/gm/manager can delete manageable users strictly within their own hotelId
+      // - Active owner/gm/manager can delete manageable users strictly within their own operational hotelId
       allow delete: if isAuthenticated() && (
         isSuperAdmin() ||
-        (uid != request.auth.uid && isActiveOwner() &&
-          'hotelId' in resource.data &&
-          'role' in resource.data &&
-          resource.data.hotelId == myHotelId() &&
-          resource.data.role in ownerManageableRoles()) ||
-        (uid != request.auth.uid && isActiveGM() &&
-          'hotelId' in resource.data &&
-          'role' in resource.data &&
-          resource.data.hotelId == myHotelId() &&
-          resource.data.role in gmManageableRoles()) ||
-        (uid != request.auth.uid && isActiveManager() &&
-          'hotelId' in resource.data &&
-          'role' in resource.data &&
-          resource.data.hotelId == myHotelId() &&
-          resource.data.role in managerManageableRoles())
+        (hasValidAssignedHotel() &&
+          isHotelOperational(myHotelId()) && (
+          (uid != request.auth.uid && isActiveOwner() &&
+            'hotelId' in resource.data &&
+            'role' in resource.data &&
+            resource.data.hotelId == myHotelId() &&
+            resource.data.role in ownerManageableRoles()) ||
+          (uid != request.auth.uid && isActiveGM() &&
+            'hotelId' in resource.data &&
+            'role' in resource.data &&
+            resource.data.hotelId == myHotelId() &&
+            resource.data.role in gmManageableRoles()) ||
+          (uid != request.auth.uid && isActiveManager() &&
+            'hotelId' in resource.data &&
+            'role' in resource.data &&
+            resource.data.hotelId == myHotelId() &&
+            resource.data.role in managerManageableRoles())
+        ))
       );
     }
 
@@ -923,12 +936,13 @@ service cloud.firestore {
 
       // Update:
       // - super_admin can update any validated hotel fields (hotelId/createdAt immutable)
-      // - Active hotel owner can update safe metadata only (ownerUid, verified, status, plan immutable)
+      // - Active hotel owner (of an operational hotel) can update safe metadata only (ownerUid, verified, status, plan immutable)
       allow update: if isAuthenticated() &&
         isValidHotel(request.resource.data, hotelId) &&
         areImmutableFieldsUnchanged(['hotelId', 'createdAt']) && (
           isSuperAdmin() ||
-          (isActiveHotelUser(hotelId) &&
+          (isHotelOperational(hotelId) &&
+            isActiveHotelUser(hotelId) &&
             isActiveOwner() &&
             areImmutableFieldsUnchanged([
               'hotelId', 'ownerUid', 'verified', 'status', 'plan', 'createdAt'
@@ -955,7 +969,7 @@ service cloud.firestore {
               ]))
           );
 
-        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm', 'manager']);
+        allow delete: if canDeleteHotelSubcollection(hotelId, ['owner', 'gm', 'manager']);
       }
 
       // ----------------------------------------------------------------------
@@ -977,7 +991,7 @@ service cloud.firestore {
                         isValidGuest(request.resource.data, hotelId) &&
                         areImmutableFieldsUnchanged(['hotelId', 'createdAt']);
 
-        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm']);
+        allow delete: if canDeleteHotelSubcollection(hotelId, ['owner', 'gm']);
       }
 
       // ----------------------------------------------------------------------
@@ -1005,7 +1019,7 @@ service cloud.firestore {
                           request.resource.data.status == resource.data.status
                         );
 
-        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm']);
+        allow delete: if canDeleteHotelSubcollection(hotelId, ['owner', 'gm']);
       }
 
       // ----------------------------------------------------------------------
@@ -1032,7 +1046,7 @@ service cloud.firestore {
                           ('status' in resource.data && resource.data.status == 'Open')
                         );
 
-        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm']);
+        allow delete: if canDeleteHotelSubcollection(hotelId, ['owner', 'gm']);
       }
 
       // ----------------------------------------------------------------------
@@ -1081,7 +1095,7 @@ service cloud.firestore {
               ]))
           );
 
-        allow delete: if canWriteHotelSubcollection(hotelId, [
+        allow delete: if canDeleteHotelSubcollection(hotelId, [
           'owner', 'gm', 'manager', 'housekeeping'
         ]);
       }
@@ -1105,7 +1119,7 @@ service cloud.firestore {
                         isValidKitchenOrder(request.resource.data, hotelId) &&
                         areImmutableFieldsUnchanged(['id', 'hotelId', 'order_type', 'createdAt']);
 
-        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm', 'manager']);
+        allow delete: if canDeleteHotelSubcollection(hotelId, ['owner', 'gm', 'manager']);
       }
 
       // ----------------------------------------------------------------------
@@ -1127,7 +1141,7 @@ service cloud.firestore {
                         isValidInventoryItem(request.resource.data, hotelId) &&
                         areImmutableFieldsUnchanged(['hotelId', 'sku', 'createdAt']);
 
-        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm', 'manager']);
+        allow delete: if canDeleteHotelSubcollection(hotelId, ['owner', 'gm', 'manager']);
       }
 
       // ----------------------------------------------------------------------
@@ -1155,7 +1169,7 @@ service cloud.firestore {
                           request.resource.data.status == resource.data.status
                         );
 
-        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm']);
+        allow delete: if canDeleteHotelSubcollection(hotelId, ['owner', 'gm']);
       }
 
       // ----------------------------------------------------------------------
@@ -1171,7 +1185,7 @@ service cloud.firestore {
                         isValidMaintenanceTicket(request.resource.data, hotelId) &&
                         areImmutableFieldsUnchanged(['id', 'hotelId', 'createdAt']);
 
-        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm', 'manager']);
+        allow delete: if canDeleteHotelSubcollection(hotelId, ['owner', 'gm', 'manager']);
       }
 
       // ----------------------------------------------------------------------
@@ -1193,7 +1207,7 @@ service cloud.firestore {
                         isValidExpense(request.resource.data, hotelId) &&
                         areImmutableFieldsUnchanged(['id', 'hotelId', 'recorded_by', 'createdAt']);
 
-        allow delete: if canWriteHotelSubcollection(hotelId, ['owner']);
+        allow delete: if canDeleteHotelSubcollection(hotelId, ['owner']);
       }
 
       // ----------------------------------------------------------------------
@@ -1215,7 +1229,7 @@ service cloud.firestore {
                         isValidStaffRecord(request.resource.data, hotelId) &&
                         areImmutableFieldsUnchanged(['hotelId', 'emp_code', 'createdAt']);
 
-        allow delete: if canWriteHotelSubcollection(hotelId, ['owner', 'gm']);
+        allow delete: if canDeleteHotelSubcollection(hotelId, ['owner', 'gm']);
       }
 
       // ----------------------------------------------------------------------
@@ -1230,7 +1244,11 @@ service cloud.firestore {
                         isValidAuditLog(request.resource.data, hotelId) &&
                         (isSuperAdmin() || request.resource.data.user_role == getUserData().role);
 
-        allow update, delete: if isSuperAdmin();
+        allow update: if isSuperAdmin() &&
+                        isValidAuditLog(request.resource.data, hotelId) &&
+                        areImmutableFieldsUnchanged(['hotelId', 'createdAt']);
+
+        allow delete: if isSuperAdmin();
       }
     }
 

@@ -6,7 +6,16 @@ import { db, createNotification } from '../db/client.ts';
 let supabaseAdmin: SupabaseClient | null = null;
 let resendClient: Resend | null = null;
 
-function sanitizeSupabaseUrl(raw?: string): string {
+export function escapeHtml(input: unknown): string {
+  return String(input ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function sanitizeSupabaseUrl(raw?: string): string {
   return (raw || '').trim().replace(/\/rest\/v1\/?$/i, '').replace(/\/+$/, '');
 }
 

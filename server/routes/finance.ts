@@ -44,7 +44,7 @@ financeRouter.get('/overview', (req, res) => {
   });
 });
 
-financeRouter.post('/invoice', (req, res) => {
+financeRouter.post('/invoice', requireRoles('owner', 'gm', 'manager', 'accounts', 'front_desk', 'pos'), (req, res) => {
   const hotelId = resolveHotelId(req);
   if (!hotelId) { res.status(400).json({ error: 'Hotel context required' }); return; }
 
@@ -52,8 +52,24 @@ financeRouter.post('/invoice', (req, res) => {
     room_number: string; room_charges: number; fb_charges: number; other_charges: number; gst_rate: number; payment_mode: string;
   };
 
-  const subtotal = Number(room_charges || 0) + Number(fb_charges || 0) + Number(other_charges || 0);
-  const rate = Number(gst_rate || 12);
+  const rCharge = Number(room_charges ?? 0);
+  const fCharge = Number(fb_charges ?? 0);
+  const oCharge = Number(other_charges ?? 0);
+  const rate = Number(gst_rate ?? 12);
+  if (
+    !Number.isFinite(rCharge) || rCharge < 0 ||
+    !Number.isFinite(fCharge) || fCharge < 0 ||
+    !Number.isFinite(oCharge) || oCharge < 0 ||
+    !Number.isFinite(rate) || rate < 0 || rate > 28
+  ) {
+    res.status(400).json({ error: 'Charges must be non-negative finite amounts and GST rate between 0% and 28%.' });
+    return;
+  }
+  const subtotal = rCharge + fCharge + oCharge;
+  if (subtotal <= 0) {
+    res.status(400).json({ error: 'Total invoice subtotal must be greater than zero.' });
+    return;
+  }
   const gstAmt = Math.round((subtotal * rate) / 100);
   const grandTotal = subtotal + gstAmt;
 
@@ -89,15 +105,18 @@ financeRouter.post('/invoice', (req, res) => {
   res.status(201).json({ ok: true, invoiceNo: invNo, txnId, grandTotal, subtotal, gstAmt });
 });
 
-financeRouter.post('/expenses', (req, res) => {
+financeRouter.post('/expenses', requireRoles('owner', 'gm', 'manager', 'accounts'), (req, res) => {
   const hotelId = resolveHotelId(req);
   if (!hotelId) { res.status(400).json({ error: 'Hotel context required' }); return; }
 
   const { category, vendor, amount, payment_mode, reference_no, notes } = req.body as {
     category: string; vendor: string; amount: number; payment_mode: string; reference_no?: string; notes?: string;
   };
-  if (!category || !vendor || !amount) { res.status(400).json({ error: 'Category, vendor, and amount are required' }); return; }
   const amt = Number(amount);
+  if (!category || !vendor || !Number.isFinite(amt) || amt <= 0) {
+    res.status(400).json({ error: 'Category, vendor, and a positive finite amount are required' });
+    return;
+  }
   const shiftId = payment_mode === 'Petty Cash' ? recordShiftPettyCash(hotelId, amt) : null;
   const id = `EXP-${Date.now().toString(36).toUpperCase()}`;
   const today = getHotelBusinessDate(hotelId);

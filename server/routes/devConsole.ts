@@ -198,11 +198,22 @@ devConsoleRouter.post('/db-query', requirePlatformAccess('dev-database', 'view')
     res.status(403).json({ error: 'Multi-statement or mutating SQL keywords are blocked.' });
     return;
   }
+  if (/\b(password_hash|pending_email_changes|dev_secret_metadata)\b/i.test(sql)) {
+    res.status(403).json({ error: 'Direct query access to credential hashes or secret metadata is restricted.' });
+    return;
+  }
   try {
     const started = performance.now();
-    const rows = db.prepare(sql).all();
+    const rawRows = db.prepare(sql).all() as Array<Record<string, unknown>>;
     const ms = Math.round((performance.now() - started) * 100) / 100;
-    res.json({ rows: rows.slice(0, 100), count: rows.length, durationMs: ms });
+    const rows = rawRows.slice(0, 100).map(r => {
+      if ('password_hash' in r) {
+        const { password_hash: _omit, ...rest } = r;
+        return rest;
+      }
+      return r;
+    });
+    res.json({ rows, count: rawRows.length, durationMs: ms });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Query syntax error' });
   }

@@ -42,7 +42,12 @@ declare global {
   }
 }
 
-const TOKEN_SECRET = process.env.SESSION_SECRET || 'grand_royale_saas_secret_fallback_2026';
+const RAW_SESSION_SECRET = (process.env.SESSION_SECRET || '').trim();
+if ((process.env.NODE_ENV === 'production' || process.env.VERCEL === '1') && RAW_SESSION_SECRET.length < 16) {
+  throw new Error('CRITICAL SECURITY ERROR: SESSION_SECRET (min 16 chars) must be set in production.');
+}
+// Ephemeral cryptographic key for local dev only if .env lacks SESSION_SECRET (zero hardcoded literal)
+const TOKEN_SECRET = RAW_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 export function signToken(payload: { userId: number; role: UserRole; exp: number; sv?: number }): string {
   const data = Buffer.from(JSON.stringify(payload)).toString('base64url');

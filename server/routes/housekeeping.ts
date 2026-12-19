@@ -72,13 +72,16 @@ housekeepingRouter.post('/minibar', (req, res) => {
   const hotelId = resolveHotelId(req);
   if (!hotelId) { res.status(400).json({ error: 'Hotel context required' }); return; }
   const { room_number, item_name, amount } = req.body as { room_number: string; item_name: string; amount: number };
-  if (!room_number || !item_name || !amount) { res.status(400).json({ error: 'Room number, item, and amount are required' }); return; }
+  const amt = Number(amount);
+  if (!room_number || !item_name || !Number.isFinite(amt) || amt <= 0) {
+    res.status(400).json({ error: 'Room number, item, and a positive amount are required' });
+    return;
+  }
   const folio = db
     .prepare("SELECT id, guest_name FROM folios WHERE hotel_id = ? AND room_number = ? AND status = 'Open' ORDER BY id DESC LIMIT 1")
     .get(hotelId, room_number) as { id: number; guest_name: string } | undefined;
 
   if (!folio) { res.status(404).json({ error: `No active guest folio for Room ${room_number}` }); return; }
-  const amt = Number(amount);
   db.prepare(`INSERT INTO folio_items (folio_id, category, description, amount, gst_rate, gst_amount, posted_by) VALUES (?, 'minibar', ?, ?, 18, ?, ?)`).run(
     folio.id, `Minibar: ${item_name}`, amt, Math.round(amt * 0.18), req.user!.full_name
   );

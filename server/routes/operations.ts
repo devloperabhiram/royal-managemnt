@@ -24,13 +24,20 @@ operationsRouter.post('/inventory', (req, res) => {
   if (!hotelId) { res.status(400).json({ error: 'Hotel context required' }); return; }
   const { sku, name, category, unit, current_stock, reorder_level, unit_cost } = req.body as Record<string, string | number>;
   if (!name || !category || !unit) { res.status(400).json({ error: 'Name, category, and unit are required' }); return; }
+  const stockVal = Number(current_stock ?? 0);
+  const reorderVal = Number(reorder_level ?? 10);
+  const costVal = Number(unit_cost ?? 0);
+  if (!Number.isFinite(stockVal) || stockVal < 0 || !Number.isFinite(reorderVal) || reorderVal < 0 || !Number.isFinite(costVal) || costVal < 0) {
+    res.status(400).json({ error: 'Stock, reorder level, and unit cost must be non-negative.' });
+    return;
+  }
   const code = String(sku || `INV-${Date.now().toString(36).toUpperCase()}`);
   const ins = db
     .prepare(
       `INSERT INTO inventory_items (hotel_id, sku, name, category, unit, current_stock, reorder_level, unit_cost, last_restocked)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(hotelId, code, String(name).trim(), String(category), String(unit), Number(current_stock || 0), Number(reorder_level || 10), Number(unit_cost || 0), getHotelBusinessDate(hotelId));
+    .run(hotelId, code, String(name).trim(), String(category), String(unit), stockVal, reorderVal, costVal, getHotelBusinessDate(hotelId));
   const item = db.prepare('SELECT * FROM inventory_items WHERE id = ?').get(Number(ins.lastInsertRowid));
   logAudit(hotelId, 'inventory', 'create', `Inventory SKU Added: ${name}`, `Initial stock: ${current_stock || 0} ${unit}`, req.user!.full_name, req.user!.role_label);
   res.status(201).json({ item });
@@ -96,8 +103,9 @@ operationsRouter.post('/purchases/orders', (req, res) => {
     const inv = db.prepare('SELECT id, name, unit_cost FROM inventory_items WHERE id = ? AND hotel_id = ?').get(it.inventory_item_id, hotelId) as
       | { id: number; name: string; unit_cost: number }
       | undefined;
-    const cost = Number(it.unit_cost ?? inv?.unit_cost ?? 100);
-    const qty = Math.max(1, Number(it.qty));
+    const rawCost = Number(it.unit_cost ?? inv?.unit_cost ?? 100);
+    const cost = Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : 0;
+    const qty = Math.max(1, Math.min(10000, Math.floor(Number(it.qty || 1))));
     totalAmount += cost * qty;
     return { inventory_item_id: it.inventory_item_id, name: inv?.name || 'Item', qty, unit_cost: cost };
   });

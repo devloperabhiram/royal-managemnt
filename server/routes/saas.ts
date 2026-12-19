@@ -16,6 +16,7 @@ import {
   syncHotelDocToFirebase,
 } from '../services/firebaseAdmin.ts';
 import {
+  escapeHtml,
   isN8nConfigured,
   isResendConfigured,
   isSupabaseConfigured,
@@ -48,20 +49,27 @@ const ROLE_LABELS: Record<UserRole, string> = {
 saasRouter.get('/superadmin/overview', requirePlatformAccess('sa-dashboard', 'view'), (_req, res) => {
   const hotels = db
     .prepare(
-      `SELECT h.*,
-        (SELECT COUNT(*) FROM rooms r WHERE r.hotel_id = h.id) as room_count,
-        (SELECT COUNT(*) FROM users u WHERE u.hotel_id = h.id) as user_count,
-        (SELECT COUNT(*) FROM reservations res WHERE res.hotel_id = h.id) as booking_count
-       FROM hotels h ORDER BY h.created_at DESC`
+      `WITH page_hotels AS (
+         SELECT * FROM hotels ORDER BY created_at DESC LIMIT 250
+       )
+       SELECT ph.*,
+         COALESCE(r.c, 0) as room_count,
+         COALESCE(u.c, 0) as user_count,
+         COALESCE(res.c, 0) as booking_count
+       FROM page_hotels ph
+       LEFT JOIN (SELECT hotel_id, COUNT(*) as c FROM rooms GROUP BY hotel_id) r ON r.hotel_id = ph.id
+       LEFT JOIN (SELECT hotel_id, COUNT(*) as c FROM users GROUP BY hotel_id) u ON u.hotel_id = ph.id
+       LEFT JOIN (SELECT hotel_id, COUNT(*) as c FROM reservations GROUP BY hotel_id) res ON res.hotel_id = ph.id
+       ORDER BY ph.created_at DESC`
     )
     .all();
 
   const users = db
     .prepare(
-      `SELECT u.id, u.firebase_uid, u.email, u.full_name, u.initials, u.role, u.role_label,
+      `SELECT u.id, u.email, u.full_name, u.initials, u.role, u.role_label,
               u.department, u.hotel_id, h.hotel_name, u.status, u.email_verified, u.created_by, u.created_at
        FROM users u LEFT JOIN hotels h ON h.id = u.hotel_id
-       ORDER BY u.id DESC`
+       ORDER BY u.id DESC LIMIT 250`
     )
     .all();
 
@@ -168,12 +176,12 @@ saasRouter.post('/superadmin/hotels', requirePlatformAccess('sa-properties', 'cr
     // Send Welcome + Verification email via Resend if configured
     if (isResendConfigured()) {
       const verifyHtml = fbResult.verifyLink
-        ? `<p><a href="${fbResult.verifyLink}">Verify Email Address</a></p>`
+        ? `<p><a href="${escapeHtml(fbResult.verifyLink)}">Verify Email Address</a></p>`
         : '';
       await sendEmailViaResend({
         to: cleanEmail,
         subject: `Welcome to ${cleanName} — Owner Portal Ready`,
-        html: `<h2>Welcome, ${cleanOwner}</h2><p>Your property portal for <strong>${cleanName}</strong> (${hotelId}) is now active.</p>${verifyHtml}`,
+        html: `<h2>Welcome, ${escapeHtml(cleanOwner)}</h2><p>Your property portal for <strong>${escapeHtml(cleanName)}</strong> (${escapeHtml(hotelId)}) is now active.</p>${verifyHtml}`,
       });
     }
 
@@ -503,7 +511,7 @@ saasRouter.post('/superadmin/users/:id/resend-verification', requirePlatformAcce
     const emailRes = await sendEmailViaResend({
       to: u.email,
       subject: 'Account Email Verification',
-      html: `<p>Hello ${u.full_name},</p><p>${link ? `<a href="${link}">Click here to verify your email</a>` : 'Your account verification has been requested by the platform administrator.'}</p>`,
+      html: `<p>Hello ${escapeHtml(u.full_name)},</p><p>${link ? `<a href="${escapeHtml(link)}">Click here to verify your email</a>` : 'Your account verification has been requested by the platform administrator.'}</p>`,
     });
     res.json({ ok: true, emailDispatched: emailRes.sent });
   } catch (err) {
@@ -589,7 +597,7 @@ saasRouter.post('/team', requireRoles('owner', 'gm', 'manager'), async (req, res
       await sendEmailViaResend({
         to: cleanEmail,
         subject: `Staff Portal Access — ${req.user!.hotel_name}`,
-        html: `<p>Hello ${cleanName},</p><p>You have been granted <strong>${ROLE_LABELS[targetRole]}</strong> access to <strong>${req.user!.hotel_name}</strong>.</p>`,
+        html: `<p>Hello ${escapeHtml(cleanName)},</p><p>You have been granted <strong>${escapeHtml(ROLE_LABELS[targetRole])}</strong> access to <strong>${escapeHtml(req.user!.hotel_name)}</strong>.</p>`,
       });
     }
 
@@ -739,6 +747,12 @@ saasRouter.post('/developer/test-n8n', requireRoles('super_admin', 'developer'),
   res.json(result);
 });
 
+const ALLOWED_UPLOAD_EXTS = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.txt', '.csv']);
+const ALLOWED_UPLOAD_MIMES = new Set([
+  'application/pdf', 'image/png', 'image/jpeg', 'image/webp', 'text/plain', 'text/csv', 'application/octet-stream',
+]);
+const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
+
 saasRouter.post('/storage/upload', requireAuth, async (req, res) => {
   const { fileName, contentType, base64Content, folder } = req.body as {
     fileName: string;
@@ -750,13 +764,29 @@ saasRouter.post('/storage/upload', requireAuth, async (req, res) => {
     res.status(400).json({ error: 'File name and content are required' });
     return;
   }
-  const hotelId = req.user!.hotel_id || 'platform';
+  const safeBaseName = path.basename(String(fileName).trim());
+  const ext = path.extname(safeBaseName).toLowerCase();
+  if (!ALLOWED_UPLOAD_EXTS.has(ext)) {
+    res.status(400).json({ error: 'Unsupported file type. Allowed: PDF, PNG, JPG, WEBP, TXT, CSV.' });
+    return;
+  }
+  const mime = String(contentType || 'application/octet-stream').toLowerCase().split(';')[0].trim();
+  if (!ALLOWED_UPLOAD_MIMES.has(mime)) {
+    res.status(400).json({ error: 'Unsupported content type for uploaded document.' });
+    return;
+  }
+  const safeFolder = String(folder || 'documents').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'documents';
   const buffer = Buffer.from(base64Content, 'base64');
+  if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
+    res.status(413).json({ error: 'Uploaded file must be between 1 byte and 4 MB.' });
+    return;
+  }
+  const hotelId = req.user!.hotel_id || 'platform';
   const result = await uploadFileToSupabase({
     hotelId,
-    folder: folder || 'documents',
-    fileName,
-    contentType: contentType || 'application/octet-stream',
+    folder: safeFolder,
+    fileName: safeBaseName,
+    contentType: mime,
     buffer,
   });
   res.json(result);

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { db, logAudit } from '../db/client.ts';
-import { hashPassword, makeInitials } from '../db/seed.ts';
+import { hashPassword, makeInitials, verifyPassword } from '../db/seed.ts';
 import { requireAuth, resolveHotelId, signToken, invalidateAuthUserCache, type AuthUser, type UserRole } from '../middleware/auth.ts';
 import { evaluateAndEnforceHotelSubscription } from '../services/subscriptionGuard.ts';
 import {
@@ -9,9 +9,10 @@ import {
   generatePasswordResetLink,
   isFirebaseAdminConfigured,
   provisionFirebaseAccount,
+  removeFirebaseAccount,
   verifyFirebaseToken,
 } from '../services/firebaseAdmin.ts';
-import { sendEmailViaResend } from '../services/integrations.ts';
+import { escapeHtml, sendEmailViaResend } from '../services/integrations.ts';
 
 export const authRouter = Router();
 
@@ -115,7 +116,7 @@ function issueSessionCookie(res: import('express').Response, user: AuthUser & { 
   res.cookie('gr_session', token, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: Boolean(process.env.VERCEL),
+    secure: Boolean(process.env.VERCEL || process.env.NODE_ENV === 'production'),
     maxAge: 24 * 60 * 60 * 1000,
     path: '/',
   });
@@ -184,9 +185,16 @@ authRouter.post('/login', async (req, res) => {
       return;
     }
 
-    if (!idToken && userRow.password_hash !== hashPassword(password || '')) {
-      res.status(401).json({ error: 'Invalid email or password.' });
-      return;
+    if (!idToken) {
+      const pwCheck = await verifyPassword(password || '', userRow.password_hash);
+      if (!pwCheck.valid) {
+        res.status(401).json({ error: 'Invalid email or password.' });
+        return;
+      }
+      if (pwCheck.needsRehash && password) {
+        db.prepare("UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?")
+          .run(hashPassword(password), userRow.id);
+      }
     }
 
     if (idToken && !verifiedFromToken && !userRow.email_verified && userRow.role !== 'super_admin' && userRow.role !== 'developer') {
@@ -269,7 +277,7 @@ authRouter.post('/login', async (req, res) => {
       activeShift,
     });
   } catch (err) {
-    console.error('Auth login error:', err);
+    console.error('Auth login error:', err instanceof Error ? err.message : 'internal error');
     res.status(500).json({ error: 'An internal error occurred.' });
   }
 });
@@ -291,13 +299,13 @@ authRouter.post('/forgot-password', async (req, res) => {
         await sendEmailViaResend({
           to: user.email,
           subject: 'Reset your password',
-          html: `<p>Hello ${user.full_name},</p><p>Click the link below to reset your password:</p><p><a href="${link}">Reset Password</a></p>`,
+          html: `<p>Hello ${escapeHtml(user.full_name)},</p><p>Click the link below to reset your password:</p><p><a href="${escapeHtml(link)}">Reset Password</a></p>`,
         });
       }
     }
     res.json({ ok: true, message: 'If an account matches this email, password reset instructions have been sent.' });
   } catch (err) {
-    console.error('Forgot password error:', err);
+    console.error('Forgot password error:', err instanceof Error ? err.message : 'internal error');
     res.status(500).json({ error: 'An internal error occurred.' });
   }
 });
@@ -314,21 +322,29 @@ authRouter.post('/send-verification', async (req, res) => {
       await sendEmailViaResend({
         to: email,
         subject: 'Verify your account email',
-        html: `<p>Please verify your email address to activate portal access:</p><p><a href="${link}">Verify Email Address</a></p>`,
+        html: `<p>Please verify your email address to activate portal access:</p><p><a href="${escapeHtml(link)}">Verify Email Address</a></p>`,
       });
     }
     res.json({ ok: true, message: 'Verification email request processed.' });
   } catch (err) {
-    console.error('Verify email error:', err);
+    console.error('Verify email error:', err instanceof Error ? err.message : 'internal error');
     res.status(500).json({ error: 'An internal error occurred.' });
   }
 });
 
 authRouter.post('/logout', requireAuth, (req, res) => {
   if (req.user) {
+    db.prepare("UPDATE users SET session_version = COALESCE(session_version, 1) + 1, updated_at = datetime('now') WHERE id = ?")
+      .run(req.user.id);
+    invalidateAuthUserCache(req.user.id);
     logAudit(req.user.hotel_id, 'auth', 'logout', 'User Signed Out', `${req.user.full_name} signed out`, req.user.full_name, req.user.role_label);
   }
-  res.clearCookie('gr_session', { path: '/' });
+  res.clearCookie('gr_session', {
+    path: '/',
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: Boolean(process.env.VERCEL || process.env.NODE_ENV === 'production'),
+  });
   res.json({ ok: true });
 });
 
@@ -370,7 +386,7 @@ authRouter.patch('/profile/details', requireAuth, async (req, res) => {
   const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as
     | { id: number; email: string; full_name: string; password_hash: string; role: string; hotel_id: string | null }
     | undefined;
-  if (!userRow || userRow.password_hash !== hashPassword(currentPassword)) {
+  if (!userRow || !(await verifyPassword(currentPassword, userRow.password_hash)).valid) {
     res.status(401).json({ error: 'Current password is incorrect.' });
     return;
   }
@@ -408,13 +424,14 @@ authRouter.post('/profile/change-password', requireAuth, async (req, res) => {
   const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as
     | { id: number; email: string; full_name: string; password_hash: string; role: string; hotel_id: string | null }
     | undefined;
-  if (!userRow || userRow.password_hash !== hashPassword(currentPassword)) {
+  if (!userRow || !(await verifyPassword(currentPassword, userRow.password_hash)).valid) {
     res.status(401).json({ error: 'Current password is incorrect.' });
     return;
   }
 
-  db.prepare("UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?")
+  db.prepare("UPDATE users SET password_hash = ?, session_version = COALESCE(session_version, 1) + 1, updated_at = datetime('now') WHERE id = ?")
     .run(hashPassword(newPassword), userRow.id);
+  invalidateAuthUserCache(userRow.id);
 
   await provisionFirebaseAccount({
     email: userRow.email,
@@ -440,7 +457,7 @@ authRouter.post('/profile/request-email-change', requireAuth, async (req, res) =
   const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as
     | { id: number; email: string; full_name: string; password_hash: string; role: string; hotel_id: string | null }
     | undefined;
-  if (!userRow || userRow.password_hash !== hashPassword(currentPassword)) {
+  if (!userRow || !(await verifyPassword(currentPassword, userRow.password_hash)).valid) {
     res.status(401).json({ error: 'Current password is incorrect.' });
     return;
   }
@@ -450,7 +467,8 @@ authRouter.post('/profile/request-email-change', requireAuth, async (req, res) =
   }
 
   const token = crypto.randomBytes(24).toString('hex');
-  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+  const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+  db.prepare('DELETE FROM pending_email_changes WHERE user_id = ?').run(userRow.id);
   db.prepare('INSERT INTO pending_email_changes (token, user_id, new_email, expires_at) VALUES (?, ?, ?, ?)')
     .run(token, userRow.id, cleanEmail, expiresAt);
 
@@ -460,7 +478,7 @@ authRouter.post('/profile/request-email-change', requireAuth, async (req, res) =
   const mailRes = await sendEmailViaResend({
     to: cleanEmail,
     subject: 'Verify Your New Account Email',
-    html: `<p>Hello ${userRow.full_name},</p><p>Click the link below to verify and apply your new account email (<strong>${cleanEmail}</strong>):</p><p><a href="${confirmUrl}">Verify &amp; Update Email</a></p>`,
+    html: `<p>Hello ${escapeHtml(userRow.full_name)},</p><p>Click the link below within 15 minutes to verify and apply your new account email (<strong>${escapeHtml(cleanEmail)}</strong>):</p><p><a href="${escapeHtml(confirmUrl)}">Verify &amp; Update Email</a></p>`,
   });
 
   res.json({
@@ -512,11 +530,52 @@ authRouter.post('/profile/one-click-forgot-password', requireAuth, async (req, r
     const out = await sendEmailViaResend({
       to: email,
       subject: 'Password Reset Request',
-      html: `<p>Hello ${req.user!.full_name},</p><p><a href="${link}">Click here to reset your password</a></p>`,
+      html: `<p>Hello ${escapeHtml(req.user!.full_name)},</p><p><a href="${escapeHtml(link)}">Click here to reset your password</a></p>`,
     });
     sent = out.sent;
   }
   res.json({ ok: true, sent, message: `Password reset email triggered for ${email}.` });
+});
+
+// Self-service account deletion / PII anonymization flow
+authRouter.delete('/profile', requireAuth, async (req, res) => {
+  const { currentPassword } = req.body as { currentPassword?: string };
+  if (!currentPassword) {
+    res.status(400).json({ error: 'Current password is required to delete your account.' });
+    return;
+  }
+  if (req.user!.role === 'super_admin') {
+    res.status(403).json({ error: 'Primary Super Admin cannot self-delete without transferring platform ownership.' });
+    return;
+  }
+  const userRow = db.prepare('SELECT id, firebase_uid, email, password_hash, hotel_id FROM users WHERE id = ?').get(req.user!.id) as
+    | { id: number; firebase_uid: string | null; email: string; password_hash: string; hotel_id: string | null }
+    | undefined;
+  if (!userRow || !(await verifyPassword(currentPassword, userRow.password_hash)).valid) {
+    res.status(401).json({ error: 'Current password is incorrect.' });
+    return;
+  }
+
+  await removeFirebaseAccount(userRow.firebase_uid, userRow.email).catch(() => {});
+  const anonEmail = `deleted_${userRow.id}_${Date.now()}@anonymized.local`;
+  db.prepare(
+    `UPDATE users SET
+      email = ?, full_name = 'Deleted User', initials = 'DU', phone = '',
+      firebase_uid = NULL, status = 'inactive', email_verified = 0,
+      password_hash = ?, session_version = COALESCE(session_version, 1) + 1,
+      updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(anonEmail, hashPassword(crypto.randomBytes(24).toString('hex')), userRow.id);
+
+  invalidateAuthUserCache(userRow.id);
+  logAudit(userRow.hotel_id, 'profile', 'delete_account', 'Account Deleted & Anonymized', `User #${userRow.id} PII removed`, 'Self-Service', req.user!.role_label);
+  res.clearCookie('gr_session', {
+    path: '/',
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: Boolean(process.env.VERCEL || process.env.NODE_ENV === 'production'),
+  });
+  res.json({ ok: true, message: 'Account data has been anonymized and deleted.' });
 });
 
 authRouter.get('/shifts', requireAuth, (req, res) => {

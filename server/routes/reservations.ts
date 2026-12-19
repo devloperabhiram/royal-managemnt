@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { db, getHotelBusinessDate, logAudit, createNotification } from '../db/client.ts';
 import { requireAuth, resolveHotelId } from '../middleware/auth.ts';
 import { recordShiftPayment } from '../services/shiftHelper.ts';
-import { sendEmailViaResend, triggerN8nAutomation } from '../services/integrations.ts';
+import { escapeHtml, sendEmailViaResend, triggerN8nAutomation } from '../services/integrations.ts';
 
 export const reservationsRouter = Router();
 reservationsRouter.use(requireAuth);
@@ -114,7 +114,12 @@ reservationsRouter.post('/', async (req, res) => {
 
   const roomRow = db.prepare('SELECT type, tariff FROM rooms WHERE hotel_id = ? AND number = ?').get(hotelId, selectedRoomNum) as { type: string; tariff: number };
   const nights = calcNights(String(checkin_date), String(checkout_date));
-  const advance = Math.max(0, Number(advance_paid || 0));
+  const rawAdvance = Number(advance_paid ?? 0);
+  if (!Number.isFinite(rawAdvance) || rawAdvance < 0) {
+    res.status(400).json({ error: 'Advance payment cannot be negative or invalid.' });
+    return;
+  }
+  const advance = rawAdvance;
 
   let guest = db.prepare('SELECT id FROM guests WHERE hotel_id = ? AND phone = ?').get(hotelId, String(guest_phone).trim()) as { id: number } | undefined;
   if (!guest) {
@@ -155,7 +160,7 @@ reservationsRouter.post('/', async (req, res) => {
     await sendEmailViaResend({
       to: String(guest_email),
       subject: `Booking Confirmed (${resId})`,
-      html: `<p>Dear ${guest_name}, your reservation <strong>${resId}</strong> for Room ${selectedRoomNum} (${checkin_date} to ${checkout_date}) is confirmed.</p>`,
+      html: `<p>Dear ${escapeHtml(guest_name)}, your reservation <strong>${escapeHtml(resId)}</strong> for Room ${escapeHtml(selectedRoomNum)} (${escapeHtml(checkin_date)} to ${escapeHtml(checkout_date)}) is confirmed.</p>`,
     });
   }
   await triggerN8nAutomation('booking.created', { hotelId, resId, guestName: guest_name, roomNumber: selectedRoomNum });
@@ -185,11 +190,16 @@ reservationsRouter.post('/walkin', (req, res) => {
   }
 
   const today = getHotelBusinessDate(hotelId);
-  const numNights = Math.max(1, Number(nights || 1));
+  const numNights = Math.max(1, Math.min(365, Math.floor(Number(nights || 1))));
   const d = new Date(today + 'T00:00:00Z');
   d.setUTCDate(d.getUTCDate() + numNights);
   const checkoutDate = d.toISOString().slice(0, 10);
-  const paid = Math.max(0, Number(amount_paid || 0));
+  const rawPaid = Number(amount_paid ?? 0);
+  if (!Number.isFinite(rawPaid) || rawPaid < 0) {
+    res.status(400).json({ error: 'Payment amount cannot be negative or invalid.' });
+    return;
+  }
+  const paid = rawPaid;
 
   let guest = db.prepare('SELECT id FROM guests WHERE hotel_id = ? AND phone = ?').get(hotelId, String(guest_phone).trim()) as { id: number } | undefined;
   if (!guest) {
@@ -331,7 +341,12 @@ reservationsRouter.post('/:id/checkout', async (req, res) => {
   const items = folio ? (db.prepare('SELECT * FROM folio_items WHERE folio_id = ?').all(folio.id) as Array<{ amount: number; gst_amount: number }>) : [];
   const grossTotal = items.reduce((s, i) => s + i.amount + i.gst_amount, 0);
   const balanceDue = Math.max(0, grossTotal - resRow.advance_paid);
-  const finalPay = settle_amount !== undefined ? Number(settle_amount) : balanceDue;
+  const rawSettle = settle_amount !== undefined ? Number(settle_amount) : balanceDue;
+  if (!Number.isFinite(rawSettle) || rawSettle < 0) {
+    res.status(400).json({ error: 'Settlement amount cannot be negative or invalid.' });
+    return;
+  }
+  const finalPay = rawSettle;
   const invNo = `INV-${Date.now().toString(36).toUpperCase()}`;
 
   if (finalPay > 0) {

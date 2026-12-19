@@ -18,5 +18,9 @@ A full-stack, multi-tenant Hospitality SaaS PMS featuring **Liquid Glassmorphism
 - [ENGINES.md](./ENGINES.md) — Python, Java, and C/C++ self-coded engines
 - [config/pms-blueprint.json](./config/pms-blueprint.json) — Machine-readable stack manifest
 
+## Security & Secret Rotation Notice
+- Never commit `.env` files or real credentials (`SESSION_SECRET`, `FIREBASE_PRIVATE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `RESEND_API_KEY`, `N8N_API_KEY`).
+- If any secret or API key was ever committed or hardcoded in earlier Git history, **rotate/regenerate it immediately** across Firebase, Supabase, Resend, and Vercel Environment Variables.
+
 ---
 Developed with ❤️ by [Abhiram](https://abhirambehera.netlify.app)

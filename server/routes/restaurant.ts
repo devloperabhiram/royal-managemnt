@@ -42,10 +42,14 @@ restaurantRouter.post('/menu', (req, res) => {
   const hotelId = resolveHotelId(req);
   if (!hotelId) { res.status(400).json({ error: 'Hotel context required' }); return; }
   const { name, category, price, is_veg } = req.body as { name: string; category: string; price: number; is_veg?: boolean };
-  if (!name || !category || !price) { res.status(400).json({ error: 'Dish name, category, and price are required' }); return; }
+  const parsedPrice = Number(price);
+  if (!name || !category || !Number.isFinite(parsedPrice) || parsedPrice <= 0) {
+    res.status(400).json({ error: 'Dish name, category, and positive price are required' });
+    return;
+  }
   const ins = db
     .prepare('INSERT INTO menu_items (hotel_id, name, category, price, is_veg, available) VALUES (?, ?, ?, ?, ?, 1)')
-    .run(hotelId, name.trim(), category, Number(price), is_veg === false ? 0 : 1);
+    .run(hotelId, name.trim(), category, parsedPrice, is_veg === false ? 0 : 1);
   const item = db.prepare('SELECT * FROM menu_items WHERE id = ?').get(Number(ins.lastInsertRowid));
   res.status(201).json({ item });
 });
@@ -72,7 +76,7 @@ restaurantRouter.post('/kot', (req, res) => {
       | { id: number; name: string; price: number; inventory_item_id: number | null; deduct_qty: number }
       | undefined;
     if (!m) continue;
-    const qty = Math.max(1, Number(entry.qty || 1));
+    const qty = Math.max(1, Math.min(200, Math.floor(Number(entry.qty || 1))));
     subtotal += m.price * qty;
     lineItems.push({ name: m.name, qty, price: m.price });
 

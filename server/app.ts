@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import dotenv from 'dotenv';
 import { initDatabase } from './db/client.ts';
@@ -37,12 +38,58 @@ export function createApiApp() {
   ensureAppBootstrapped();
 
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  // Strict CORS allowlist (never Access-Control-Allow-Origin: *)
+  const allowedOrigins = new Set(
+    [
+      process.env.APP_URL,
+      ...(process.env.ALLOWED_ORIGINS || '').split(','),
+      'https://royalmanagement.vercel.app',
+      ...(process.env.NODE_ENV !== 'production' ? ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:5173'] : []),
+    ]
+      .map(s => (s || '').trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  );
+
+  // Security Headers + CORS middleware
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self' 'unsafe-inline' https://apis.google.com https://www.googletagmanager.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebasedatabase.app https://*.supabase.co https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.google-analytics.com wss://*.firebaseio.com wss://*.firebasedatabase.app; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    );
+
+    const origin = (req.headers.origin || '').trim().replace(/\/+$/, '');
+    if (origin) {
+      if (allowedOrigins.has(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Hotel-Id,X-N8N-Api-Key,X-Webhook-Secret,X-Webhook-Signature');
+        res.setHeader('Vary', 'Origin');
+      } else if (req.method === 'OPTIONS' || req.path.startsWith('/api')) {
+        res.status(403).json({ error: 'Cross-origin request blocked by CORS policy.' });
+        return;
+      }
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '6mb' }));
   app.use(gatewayTelemetryMiddleware);
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, timestamp: new Date().toISOString(), runtime: process.env.VERCEL ? 'vercel' : 'node' });
+    res.json({ ok: true, timestamp: new Date().toISOString() });
   });
 
   app.use('/api/auth', authRouter);
@@ -79,8 +126,9 @@ export function createApiApp() {
       res.status(400).json({ error: 'Malformed JSON request payload.' });
       return;
     }
-    console.error('Unhandled API error:', err);
-    res.status(err.status || 500).json({ error: 'An internal error occurred.' });
+    const correlationId = `REQ-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+    console.error(`[${correlationId}] Unhandled API error:`, err.message);
+    res.status(err.status || 500).json({ error: 'An internal error occurred.', correlationId });
   });
 
   return app;
