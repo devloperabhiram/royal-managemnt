@@ -1,0 +1,10 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /data/
+
+User-agent: Googlebot
+Allow: /
+Disallow: /api/
+
+Sitemap: https://royalmanagement.vercel.app/sitemap.xml

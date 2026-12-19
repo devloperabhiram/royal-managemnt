@@ -1,0 +1,20 @@
+{
+  "name": "Royal Management — Enterprise Hotel PMS",
+  "short_name": "Royal PMS",
+  "description": "Cloud multi-property Hotel PMS & Hospitality SaaS for hotels, resorts, hostels, and guest houses.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "orientation": "any",
+  "categories": ["business", "productivity", "hospitality"],
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

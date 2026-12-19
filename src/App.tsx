@@ -173,6 +173,16 @@ function PmsShell() {
   }, [user, permissions, currentModule, activeFeatureSlug, hasPlatformPerm]);
 
   useEffect(() => {
+    if (!user) {
+      document.title = 'Royal Management — Cloud Hotel PMS & Multi-Property Hospitality SaaS';
+      return;
+    }
+    const navMatch = NAV_ITEMS.find(n => n.key === currentModule)?.label || 'Dashboard';
+    const propTitle = user.hotel_name || 'Royal Management';
+    document.title = `${navMatch} — ${propTitle}`;
+  }, [user, currentModule]);
+
+  useEffect(() => {
     document.body.classList.toggle('theme-liquid', theme === 'liquid');
     document.body.classList.toggle('theme-dark', theme === 'dark');
     document.body.classList.toggle('theme-light', theme === 'light');

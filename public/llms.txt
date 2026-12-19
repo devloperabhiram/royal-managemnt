@@ -1,0 +1,14 @@
+# Royal Management — Enterprise Hotel PMS & Hospitality SaaS
+
+URL: https://royalmanagement.vercel.app/
+Author: Abhiram Behera (https://abhirambehera.netlify.app)
+
+## Summary
+Royal Management is a multi-tenant cloud Property Management System (PMS) designed for hotels, resorts, hostels, and guest houses.
+
+## Core Capabilities
+- Multi-property Owner Console, Branch Management, and Role-Based Access Control (Super Admin, Developer, Owner, GM, Manager, Front Desk, Housekeeping, POS, Accounts, Cleaner, Staff)
+- Front Desk Operations, Walk-in Check-In, Reservations, Room Allocation, Hostel Bed Management, and Availability Calendars
+- GST Tax Invoicing, Guest Folios, POS & Restaurant KOT Billing, Expenses, Shift Handover, and Payroll
+- Housekeeping Tasks, Maintenance Tickets, Inventory & Procurement, Banquet & Events, and OTA Channel Management
+- Offline IndexedDB Mirror, SQLite WAL Engine, Realtime Sync, and Automated Webhook Workflows

@@ -46,7 +46,7 @@ export function LoginScreen() {
   };
 
   return (
-    <div className="login-backdrop">
+    <main className="login-backdrop" aria-label="Royal Management Portal Sign-In">
       <motion.div
         className="login-shell"
         style={{ maxWidth: 460, gridTemplateColumns: '1fr' }}
@@ -54,18 +54,18 @@ export function LoginScreen() {
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.35 }}
       >
-        <div className="login-form-panel" style={{ padding: '36px 32px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4 }}>
+        <section className="login-form-panel" style={{ padding: '36px 32px' }}>
+          <header style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4 }}>
             <div className="brand-logo" style={{ width: 42, height: 42 }}>
               <Crown size={22} />
             </div>
             <div>
               <h1 style={{ fontFamily: 'var(--font-serif)', fontSize: '1.35rem', fontWeight: 700, margin: 0 }}>
-                Hospitality Cloud PMS
+                Royal Management — Cloud Hotel PMS
               </h1>
-              <span className="brand-badge">Enterprise Portal Sign-In</span>
+              <span className="brand-badge">Enterprise Hospitality SaaS</span>
             </div>
-          </div>
+          </header>
 
           {mode === 'login' ? (
             <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 16 }}>
@@ -187,14 +187,14 @@ export function LoginScreen() {
             </form>
           )}
 
-          <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', textAlign: 'center', borderTop: '1px solid var(--border-subtle)', paddingTop: 12, marginTop: 4 }}>
+          <footer style={{ fontSize: '0.78rem', color: 'var(--text-muted)', textAlign: 'center', borderTop: '1px solid var(--border-subtle)', paddingTop: 12, marginTop: 4 }}>
             Developed with ❤️ by{' '}
             <a href="https://abhirambehera.netlify.app" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--gold-primary)', fontWeight: 700, textDecoration: 'underline' }}>
               Abhiram
             </a>
-          </div>
-        </div>
+          </footer>
+        </section>
       </motion.div>
-    </div>
+    </main>
   );
 }
