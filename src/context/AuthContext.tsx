@@ -104,22 +104,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         } catch (fbErr) {
           if (fbErr instanceof ApiError) {
             if (fbErr.status === 401) throw new Error('Invalid email or password.');
-            if (fbErr.status === 403) throw new Error(fbErr.message);
-            throw new Error('An internal error occurred.');
-          }
-          // If Firebase user hasn't been synced yet or Email/Password provider isn't enabled,
-          // let backend /api/auth/login verify credentials against SQLite & auto-sync Firebase.
-          const code = (fbErr as { code?: string })?.code || '';
-          const allowBackendVerify =
-            code === 'auth/invalid-credential' ||
-            code === 'auth/user-not-found' ||
-            code === 'auth/wrong-password' ||
-            code === 'auth/operation-not-allowed' ||
-            code === 'auth/network-request-failed' ||
-            code === 'auth/configuration-not-found';
-          if (!allowBackendVerify) {
-            if (code === 'auth/invalid-email') throw new Error('Invalid email or password.');
-            throw new Error('An internal error occurred.');
+            if (fbErr.status === 403 || fbErr.status === 429) throw new Error(fbErr.message);
+            // Fall through on 500 server token verification glitch so email+password login can still verify
+          } else {
+            const code = (fbErr as { code?: string })?.code || '';
+            const allowBackendVerify =
+              code === 'auth/invalid-credential' ||
+              code === 'auth/user-not-found' ||
+              code === 'auth/wrong-password' ||
+              code === 'auth/operation-not-allowed' ||
+              code === 'auth/network-request-failed' ||
+              code === 'auth/configuration-not-found' ||
+              code === 'auth/too-many-requests';
+            if (!allowBackendVerify) {
+              if (code === 'auth/invalid-email') throw new Error('Invalid email or password.');
+              throw new Error('An internal error occurred.');
+            }
           }
         }
       }
@@ -142,7 +142,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.status === 401 || err.status === 400) throw new Error('Invalid email or password.');
-        if (err.status === 403) throw new Error(err.message);
+        if (err.status === 403 || err.status === 429) throw new Error(err.message);
         throw new Error('An internal error occurred.');
       }
       if (err instanceof Error && (err.message === 'Invalid email or password.' || err.message.includes('verify') || err.message.includes('suspended') || err.message.includes('expired'))) {

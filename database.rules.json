@@ -35,6 +35,7 @@
       ".write": "auth != null && auth.provider != 'anonymous' && root.child('users').child(auth.uid).child('status').val() == 'active' && (root.child('users').child(auth.uid).child('role').val() == 'super_admin' || root.child('users').child(auth.uid).child('role').val() == 'developer')"
     },
     "users": {
+      ".indexOn": ["email", "hotelId"],
       "$uid": {
         ".read": "auth != null && auth.provider != 'anonymous' && (auth.uid == $uid || (root.child('users').child(auth.uid).child('role').val() == 'super_admin' && root.child('users').child(auth.uid).child('status').val() == 'active'))",
         ".write": "auth != null && auth.provider != 'anonymous' && root.child('users').child(auth.uid).child('role').val() == 'super_admin' && root.child('users').child(auth.uid).child('status').val() == 'active'",

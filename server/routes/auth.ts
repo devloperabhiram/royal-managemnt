@@ -7,9 +7,11 @@ import { evaluateAndEnforceHotelSubscription } from '../services/subscriptionGua
 import {
   generateEmailVerificationLink,
   generatePasswordResetLink,
+  hydrateUserFromFirestore,
   isFirebaseAdminConfigured,
   provisionFirebaseAccount,
   removeFirebaseAccount,
+  verifyFirebasePasswordRest,
   verifyFirebaseToken,
 } from '../services/firebaseAdmin.ts';
 import { escapeHtml, sendEmailViaResend } from '../services/integrations.ts';
@@ -85,13 +87,14 @@ function resolvePlatformPermissionMap(user: AuthUser): Record<string, PlatformSe
 function resolveUserPermissions(user: AuthUser): string[] {
   if (user.role === 'admin' || user.role === 'platform_team') {
     const pMap = resolvePlatformPermissionMap(user);
-    const mods: string[] = ['profile'];
+    const mods: string[] = [];
     if ([...SA_PRIMARY_SECTIONS].some(k => pMap[k]?.view)) mods.push('superadmin');
     if ([...SA_EXTRA_SECTIONS].some(k => pMap[k]?.view)) mods.push('superadmin-ops');
     if (Object.entries(pMap).some(([k, v]) => k.startsWith('dev-') && v.view)) {
       mods.push('developer');
       mods.push('developer-ops');
     }
+    mods.push('profile');
     return mods;
   }
   const base = [...(ROLE_PERMISSIONS[user.role] || [])];
@@ -112,7 +115,7 @@ function resolveUserPermissions(user: AuthUser): string[] {
 
 function issueSessionCookie(res: import('express').Response, user: AuthUser & { session_version?: number }) {
   const exp = Date.now() + 24 * 60 * 60 * 1000;
-  const token = signToken({ userId: user.id, role: user.role, exp, sv: user.session_version ?? 1 });
+  const token = signToken({ userId: user.id, email: user.email, role: user.role, exp, sv: user.session_version ?? 1 });
   res.cookie('gr_session', token, {
     httpOnly: true,
     sameSite: 'lax',
@@ -150,6 +153,7 @@ authRouter.post('/login', async (req, res) => {
     let normalizedEmail = (email || '').trim().toLowerCase();
     let verifiedFromToken = false;
     let firebaseUid: string | null = null;
+    let decodedClaims: { role?: string; hotelId?: string | null; name?: string } | undefined;
 
     if (idToken) {
       if (!isFirebaseAdminConfigured()) {
@@ -164,21 +168,43 @@ authRouter.post('/login', async (req, res) => {
       normalizedEmail = decoded.email.toLowerCase();
       verifiedFromToken = Boolean(decoded.email_verified);
       firebaseUid = decoded.uid;
+      decodedClaims = {
+        role: typeof decoded.role === 'string' ? decoded.role : undefined,
+        hotelId: typeof decoded.hotelId === 'string' ? decoded.hotelId : null,
+        name: typeof decoded.name === 'string' ? decoded.name : undefined,
+      };
     } else if (!normalizedEmail || !password) {
       res.status(400).json({ error: 'Invalid email or password.' });
       return;
     }
 
-    const userRow = db
-      .prepare(
-        `SELECT u.*, h.hotel_name, h.status as hotel_status
-         FROM users u
-         LEFT JOIN hotels h ON h.id = u.hotel_id
-         WHERE u.email = ?`
-      )
-      .get(normalizedEmail) as
+    const fetchUserStmt = db.prepare(
+      `SELECT u.*, h.hotel_name, h.status as hotel_status
+       FROM users u
+       LEFT JOIN hotels h ON h.id = u.hotel_id
+       WHERE lower(u.email) = lower(?)`
+    );
+
+    let userRow = fetchUserStmt.get(normalizedEmail) as
       | (AuthUser & { password_hash: string; hotel_status: string | null })
       | undefined;
+
+    if (!userRow && idToken && isFirebaseAdminConfigured()) {
+      await hydrateUserFromFirestore(normalizedEmail, firebaseUid, undefined, decodedClaims);
+      userRow = fetchUserStmt.get(normalizedEmail) as
+        | (AuthUser & { password_hash: string; hotel_status: string | null })
+        | undefined;
+    }
+
+    if (!userRow && !idToken && password) {
+      const fbRest = await verifyFirebasePasswordRest(normalizedEmail, password);
+      if (fbRest.ok) {
+        await hydrateUserFromFirestore(normalizedEmail, fbRest.localId, password);
+        userRow = fetchUserStmt.get(normalizedEmail) as
+          | (AuthUser & { password_hash: string; hotel_status: string | null })
+          | undefined;
+      }
+    }
 
     if (!userRow) {
       res.status(401).json({ error: 'Invalid email or password.' });
@@ -188,10 +214,15 @@ authRouter.post('/login', async (req, res) => {
     if (!idToken) {
       const pwCheck = await verifyPassword(password || '', userRow.password_hash);
       if (!pwCheck.valid) {
-        res.status(401).json({ error: 'Invalid email or password.' });
-        return;
-      }
-      if (pwCheck.needsRehash && password) {
+        // Fallback: user may have changed password via Firebase Reset Email or another serverless node
+        const fbRest = password ? await verifyFirebasePasswordRest(normalizedEmail, password) : { ok: false };
+        if (!fbRest.ok) {
+          res.status(401).json({ error: 'Invalid email or password.' });
+          return;
+        }
+        await hydrateUserFromFirestore(normalizedEmail, fbRest.localId, password);
+        userRow = (fetchUserStmt.get(normalizedEmail) as unknown as typeof userRow) || userRow;
+      } else if (pwCheck.needsRehash && password) {
         db.prepare("UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?")
           .run(hashPassword(password), userRow.id);
       }

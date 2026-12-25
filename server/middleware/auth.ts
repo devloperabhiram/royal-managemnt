@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { db } from '../db/client.ts';
 import { evaluateAndEnforceHotelSubscription } from '../services/subscriptionGuard.ts';
+import { hydrateUserFromFirestore, isFirebaseAdminConfigured } from '../services/firebaseAdmin.ts';
 
 export type UserRole =
   | 'super_admin'
@@ -49,13 +50,13 @@ if ((process.env.NODE_ENV === 'production' || process.env.VERCEL === '1') && RAW
 // Ephemeral cryptographic key for local dev only if .env lacks SESSION_SECRET (zero hardcoded literal)
 const TOKEN_SECRET = RAW_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
-export function signToken(payload: { userId: number; role: UserRole; exp: number; sv?: number }): string {
+export function signToken(payload: { userId: number; email?: string; role: UserRole; exp: number; sv?: number }): string {
   const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(data).digest('base64url');
   return `${data}.${sig}`;
 }
 
-export function verifyToken(token: string): { userId: number; role: UserRole; exp: number; sv?: number } | null {
+export function verifyToken(token: string): { userId: number; email?: string; role: UserRole; exp: number; sv?: number } | null {
   try {
     const [data, sig] = token.split('.');
     if (!data || !sig) return null;
@@ -83,17 +84,20 @@ function parseCookies(cookieHeader?: string): Record<string, string> {
 
 const AUTH_CACHE_TTL_MS = 5_000;
 const MAX_AUTH_CACHE = 25_000;
-const authUserCache = new Map<number, { user: AuthUser; hotelStatus: string | null; cachedAt: number }>();
+const authUserCache = new Map<string, { user: AuthUser; hotelStatus: string | null; cachedAt: number }>();
 
 export function invalidateAuthUserCache(userId?: number, hotelId?: string) {
   if (userId !== undefined) {
-    authUserCache.delete(userId);
+    authUserCache.delete(`id:${userId}`);
+    for (const [key, entry] of authUserCache.entries()) {
+      if (entry.user.id === userId) authUserCache.delete(key);
+    }
     return;
   }
   if (hotelId !== undefined) {
-    for (const [uid, entry] of authUserCache.entries()) {
+    for (const [key, entry] of authUserCache.entries()) {
       if (entry.user.hotel_id === hotelId) {
-        authUserCache.delete(uid);
+        authUserCache.delete(key);
       }
     }
     return;
@@ -101,7 +105,33 @@ export function invalidateAuthUserCache(userId?: number, hotelId?: string) {
   authUserCache.clear();
 }
 
-export function requireAuth(req: Request, res: Response, next: NextFunction) {
+function queryAuthUserRow(userId: number, email?: string): (AuthUser & { hotel_status?: string | null }) | undefined {
+  if (email) {
+    const byEmail = db
+      .prepare(
+        `SELECT u.id, u.firebase_uid, u.email, u.full_name, u.initials, u.role, u.role_label,
+                u.department, u.hotel_id, h.hotel_name, h.status as hotel_status,
+                u.status, u.email_verified, u.session_version
+         FROM users u
+         LEFT JOIN hotels h ON h.id = u.hotel_id
+         WHERE lower(u.email) = lower(?)`
+      )
+      .get(email) as (AuthUser & { hotel_status?: string | null }) | undefined;
+    if (byEmail) return byEmail;
+  }
+  return db
+    .prepare(
+      `SELECT u.id, u.firebase_uid, u.email, u.full_name, u.initials, u.role, u.role_label,
+              u.department, u.hotel_id, h.hotel_name, h.status as hotel_status,
+              u.status, u.email_verified, u.session_version
+       FROM users u
+       LEFT JOIN hotels h ON h.id = u.hotel_id
+       WHERE u.id = ?`
+    )
+    .get(userId) as (AuthUser & { hotel_status?: string | null }) | undefined;
+}
+
+export async function requireAuth(req: Request, res: Response, next: NextFunction) {
   const cookies = parseCookies(req.headers.cookie);
   const bearer = req.headers.authorization?.startsWith('Bearer ')
     ? req.headers.authorization.slice(7)
@@ -119,19 +149,15 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
     return;
   }
 
+  const cacheKey = decoded.email ? `email:${decoded.email.toLowerCase()}` : `id:${decoded.userId}`;
   const now = Date.now();
-  let cached = authUserCache.get(decoded.userId);
+  let cached = authUserCache.get(cacheKey);
   if (!cached || now - cached.cachedAt >= AUTH_CACHE_TTL_MS) {
-    const row = db
-      .prepare(
-        `SELECT u.id, u.firebase_uid, u.email, u.full_name, u.initials, u.role, u.role_label,
-                u.department, u.hotel_id, h.hotel_name, h.status as hotel_status,
-                u.status, u.email_verified, u.session_version
-         FROM users u
-         LEFT JOIN hotels h ON h.id = u.hotel_id
-         WHERE u.id = ?`
-      )
-      .get(decoded.userId) as (AuthUser & { hotel_status?: string | null }) | undefined;
+    let row = queryAuthUserRow(decoded.userId, decoded.email);
+    if (!row && decoded.email && isFirebaseAdminConfigured()) {
+      await hydrateUserFromFirestore(decoded.email);
+      row = queryAuthUserRow(decoded.userId, decoded.email);
+    }
 
     if (!row) {
       res.status(401).json({ error: 'Account is inactive, suspended, or not found' });
@@ -144,7 +170,7 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
       if (oldestUid !== undefined) authUserCache.delete(oldestUid);
     }
     cached = { user: userOnly, hotelStatus: hotel_status ?? null, cachedAt: now };
-    authUserCache.set(decoded.userId, cached);
+    authUserCache.set(cacheKey, cached);
   }
 
   const user = cached.user;
@@ -154,7 +180,7 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
   }
 
   if (decoded.sv !== undefined && user.session_version !== undefined && decoded.sv !== user.session_version) {
-    authUserCache.delete(decoded.userId);
+    authUserCache.delete(cacheKey);
     res.status(401).json({ error: 'Session revoked by administrator. Please sign in again.' });
     return;
   }
@@ -190,6 +216,41 @@ export function requireRoles(...allowedRoles: UserRole[]) {
       return;
     }
     next();
+  };
+}
+
+export function requirePlatformAccessAny(
+  sectionKeys: string[],
+  action: 'view' | 'create' | 'edit' | 'delete' | 'approve' = 'view'
+) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    if (req.user.role === 'super_admin') {
+      next();
+      return;
+    }
+    if (req.user.role === 'developer' && sectionKeys.some(k => k.startsWith('dev-'))) {
+      next();
+      return;
+    }
+    if (req.user.role === 'admin' || req.user.role === 'platform_team') {
+      const field = `can_${action}`;
+      for (const sectionKey of sectionKeys) {
+        const perm = db
+          .prepare('SELECT can_view, can_create, can_edit, can_delete, can_approve FROM platform_user_permissions WHERE user_id = ? AND section_key = ?')
+          .get(req.user.id, sectionKey) as Record<string, number> | undefined;
+        if (perm && perm.can_view && perm[field]) {
+          next();
+          return;
+        }
+      }
+      res.status(403).json({ error: `Permission denied: "${sectionKeys.join(' / ')}" (${action}) is not assigned to your Admin role.` });
+      return;
+    }
+    res.status(403).json({ error: 'Access denied for your role' });
   };
 }
 

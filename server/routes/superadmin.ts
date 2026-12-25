@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { db, logAudit } from '../db/client.ts';
 import { requireAuth, requirePlatformAccess, invalidateAuthUserCache } from '../middleware/auth.ts';
 import { sendEmailViaResend, triggerN8nAutomation } from '../services/integrations.ts';
-import { syncFirebaseUserStatus } from '../services/firebaseAdmin.ts';
+import { syncFirebaseUserStatus, syncHotelDocToFirebase, syncUserPermissionsToFirestore, hydrateAllSaasRecordsFromFirestore } from '../services/firebaseAdmin.ts';
 import { evaluateAndEnforceHotelSubscription, invalidateSubscriptionCache } from '../services/subscriptionGuard.ts';
 
 export const superadminRouter = Router();
@@ -14,7 +14,10 @@ function csvCell(v: unknown): string {
 }
 
 // --- 01. SUPER ADMIN DASHBOARD (ZERO FAKE DATA, INDEX-BOUNDED FOR 100K+ SCALE) ---
-superadminRouter.get('/dashboard', requirePlatformAccess('sa-dashboard', 'view'), (req, res) => {
+superadminRouter.get('/dashboard', requirePlatformAccess('sa-dashboard', 'view'), async (req, res) => {
+  if (process.env.VERCEL === '1') {
+    await hydrateAllSaasRecordsFromFirestore();
+  }
   const limit = Math.min(500, Math.max(10, Number(req.query.limit || 250)));
 
   const hotels = db
@@ -112,7 +115,10 @@ superadminRouter.get('/dashboard', requirePlatformAccess('sa-dashboard', 'view')
 });
 
 // --- 02 & 03. PROPERTY LIST, APPROVAL, LIFECYCLE, TRANSFER & WHITE-LABEL ---
-superadminRouter.get('/properties', requirePlatformAccess('sa-properties', 'view'), (req, res) => {
+superadminRouter.get('/properties', requirePlatformAccess('sa-properties', 'view'), async (req, res) => {
+  if (process.env.VERCEL === '1') {
+    await hydrateAllSaasRecordsFromFirestore();
+  }
   const limit = Math.min(500, Math.max(10, Number(req.query.limit || 250)));
   const offset = Math.max(0, Number(req.query.offset || 0));
   const hotels = db
@@ -135,7 +141,10 @@ superadminRouter.get('/properties', requirePlatformAccess('sa-properties', 'view
   res.json({ hotels, total });
 });
 
-superadminRouter.get('/users', requirePlatformAccess('sa-owners', 'view'), (req, res) => {
+superadminRouter.get('/users', requirePlatformAccess('sa-owners', 'view'), async (req, res) => {
+  if (process.env.VERCEL === '1') {
+    await hydrateAllSaasRecordsFromFirestore();
+  }
   const limit = Math.min(500, Math.max(10, Number(req.query.limit || 250)));
   const offset = Math.max(0, Number(req.query.offset || 0));
   const users = db
@@ -185,8 +194,23 @@ superadminRouter.patch('/properties/:id/lifecycle', requirePlatformAccess('sa-ap
 
   invalidateSubscriptionCache(id);
   invalidateAuthUserCache(undefined, id);
+  const updatedHotel = db.prepare('SELECT * FROM hotels WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (updatedHotel) {
+    void syncHotelDocToFirebase({
+      id: String(updatedHotel.id),
+      hotel_name: String(updatedHotel.hotel_name || ''),
+      branch_name: String(updatedHotel.branch_name || 'Main Property'),
+      owner_uid: (updatedHotel.owner_uid as string) || null,
+      owner_email: String(updatedHotel.owner_email || ''),
+      owner_name: String(updatedHotel.owner_name || ''),
+      status: String(updatedHotel.status || 'active'),
+      verified: Number(updatedHotel.verified || 0),
+      total_rooms: Number(updatedHotel.total_rooms || 0),
+      plan: String(updatedHotel.plan || 'Enterprise SaaS'),
+    }).catch(() => {});
+  }
   logAudit(id, 'superadmin', 'lifecycle', `Property Lifecycle Updated: ${existing.hotel_name}`, JSON.stringify(b), req.user!.full_name, req.user!.role_label);
-  res.json({ hotel: db.prepare('SELECT * FROM hotels WHERE id = ?').get(id) });
+  res.json({ hotel: updatedHotel });
 });
 
 // --- 05, 06 & 07. ADMIN / TEAM GRANULAR PERMISSIONS & ROLES ---
@@ -198,7 +222,7 @@ superadminRouter.get('/admin-permissions/:userId', requirePlatformAccess('sa-adm
   res.json({ target, permissions: perms, roles });
 });
 
-superadminRouter.put('/admin-permissions/:userId', requirePlatformAccess('sa-admins', 'edit'), (req, res) => {
+superadminRouter.put('/admin-permissions/:userId', requirePlatformAccess('sa-admins', 'edit'), async (req, res) => {
   const userId = Number(req.params.userId);
   const { custom_role_name, permissions } = req.body as {
     custom_role_name?: string;
@@ -233,6 +257,11 @@ superadminRouter.put('/admin-permissions/:userId', requirePlatformAccess('sa-adm
       p.can_approve ? 1 : 0
     );
   }
+  const targetUser = db.prepare('SELECT email FROM users WHERE id = ?').get(userId) as { email: string } | undefined;
+  if (targetUser) {
+    await syncUserPermissionsToFirestore(targetUser.email, custom_role_name || '', permissions);
+  }
+  invalidateAuthUserCache(userId);
   logAudit(null, 'superadmin', 'update_permissions', `Admin Permissions Saved`, `Updated ${permissions.length} rules for User #${userId}`, req.user!.full_name, req.user!.role_label);
   res.json({ ok: true, permissions: db.prepare('SELECT * FROM platform_user_permissions WHERE user_id = ?').all(userId) });
 });

@@ -96,15 +96,44 @@ const ADMIN_PERMISSION_SECTIONS = [
   { key: 'sa-extra', label: 'Leads, Referrals, Domains & Incidents' },
 ];
 
+const DEV_PERMISSION_SECTIONS = [
+  { key: 'dev-dashboard', label: 'Developer: Dashboard & Health' },
+  { key: 'dev-code', label: 'Developer: Source Explorer & Packages' },
+  { key: 'dev-api', label: 'Developer: API Console, Gateway & n8n' },
+  { key: 'dev-database', label: 'Developer: Database & Rules Inspector' },
+  { key: 'dev-security', label: 'Developer: Antivirus, Secrets & Security' },
+  { key: 'dev-devops', label: 'Developer: CI/CD, Tasks & Runbooks' },
+  { key: 'dev-observability', label: 'Developer: Traces, Errors & QA' },
+  { key: 'dev-cost', label: 'Developer: Infrastructure & Cost' },
+];
+
+const ALL_PLATFORM_SECTIONS = [...ADMIN_PERMISSION_SECTIONS, ...DEV_PERMISSION_SECTIONS];
+
 type PermDraft = Record<string, { can_view: boolean; can_create: boolean; can_edit: boolean; can_delete: boolean; can_approve: boolean }>;
 
 function emptyPermDraft(allowAll = false): PermDraft {
   return Object.fromEntries(
-    ADMIN_PERMISSION_SECTIONS.map(s => [
+    ALL_PLATFORM_SECTIONS.map(s => [
       s.key,
       { can_view: allowAll, can_create: allowAll, can_edit: allowAll, can_delete: allowAll, can_approve: allowAll },
     ])
   );
+}
+
+function defaultPermDraftForRole(role: string): PermDraft {
+  const base = emptyPermDraft(false);
+  if (role === 'developer') {
+    for (const s of DEV_PERMISSION_SECTIONS) {
+      base[s.key] = { can_view: true, can_create: true, can_edit: true, can_delete: true, can_approve: true };
+    }
+    return base;
+  }
+  if (role === 'admin' || role === 'platform_team') {
+    base['sa-dashboard'] = { can_view: true, can_create: false, can_edit: false, can_delete: false, can_approve: false };
+    base['sa-properties'] = { can_view: true, can_create: true, can_edit: true, can_delete: false, can_approve: true };
+    base['sa-owners'] = { can_view: true, can_create: true, can_edit: true, can_delete: false, can_approve: false };
+  }
+  return base;
 }
 
 export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initialTab?: string; lockedTab?: boolean; focusSection?: string } = {}) {
@@ -135,6 +164,7 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
   const [ownerName, setOwnerName] = useState('');
   const [ownerEmail, setOwnerEmail] = useState('');
   const [ownerPassword, setOwnerPassword] = useState('');
+  const [ownerConfirmPassword, setOwnerConfirmPassword] = useState('');
   const [roomCount, setRoomCount] = useState('20');
   const [planName, setPlanName] = useState('Enterprise SaaS');
   const [subDays, setSubDays] = useState('30');
@@ -155,11 +185,12 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
   const [nuName, setNuName] = useState('');
   const [nuEmail, setNuEmail] = useState('');
   const [nuPass, setNuPass] = useState('');
+  const [nuConfirmPass, setNuConfirmPass] = useState('');
   const [nuRole, setNuRole] = useState<'admin' | 'platform_team' | 'owner' | 'developer' | 'super_admin'>('admin');
   const [nuDept, setNuDept] = useState('Platform Operations');
   const [nuHotelId, setNuHotelId] = useState('');
   const [nuCustomRole, setNuCustomRole] = useState('');
-  const [nuPerms, setNuPerms] = useState<PermDraft>(() => emptyPermDraft(false));
+  const [nuPerms, setNuPerms] = useState<PermDraft>(() => defaultPermDraftForRole('admin'));
 
   // Edit Admin Permissions Modal (edit anytime later!)
   const [permTarget, setPermTarget] = useState<{ id: number; full_name: string; email: string; role: string } | null>(null);
@@ -177,7 +208,9 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
   const [editUser, setEditUser] = useState<SaDashboardData['users'][0] | null>(null);
   const [euName, setEuName] = useState('');
   const [euRole, setEuRole] = useState('');
+  const [euHotelId, setEuHotelId] = useState('');
   const [euPass, setEuPass] = useState('');
+  const [euConfirmPass, setEuConfirmPass] = useState('');
 
   // Plan & Invoice forms
   const [spName, setSpName] = useState('');
@@ -258,17 +291,25 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
 
   const handleCreateHotel = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (ownerPassword.length < 6) {
+      showToast('Owner initial password must be at least 6 characters.', 'danger');
+      return;
+    }
+    if (ownerPassword !== ownerConfirmPassword) {
+      showToast('Initial Password and Confirm Initial Password do not match.', 'danger');
+      return;
+    }
     try {
       await api('/api/saas/superadmin/hotels', {
         method: 'POST',
         body: JSON.stringify({
           hotel_name: hotelName, branch_name: branchName, owner_name: ownerName,
-          owner_email: ownerEmail, owner_password: ownerPassword, total_rooms: Number(roomCount || 0),
-          plan: planName, gstin, subscription_days: Number(subDays || 30),
+          owner_email: ownerEmail, owner_password: ownerPassword, owner_confirm_password: ownerConfirmPassword,
+          total_rooms: Number(roomCount || 0), plan: planName, gstin, subscription_days: Number(subDays || 30),
         }),
       });
       showToast(`Property "${hotelName}" created cleanly (${subDays} days subscription)`, 'success');
-      setHotelName(''); setOwnerName(''); setOwnerEmail(''); setOwnerPassword(''); setGstin(''); setSubDays('30');
+      setHotelName(''); setOwnerName(''); setOwnerEmail(''); setOwnerPassword(''); setOwnerConfirmPassword(''); setGstin(''); setSubDays('30');
       loadData();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to create property', 'danger');
@@ -277,14 +318,36 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
 
   const handleCreateUserWithPerms = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (nuPass.length < 6) {
+      showToast('Initial password must be at least 6 characters.', 'danger');
+      return;
+    }
+    if (nuPass !== nuConfirmPass) {
+      showToast('Initial Password and Confirm Initial Password do not match.', 'danger');
+      return;
+    }
+    if (nuRole === 'owner' && !nuHotelId) {
+      showToast('Please select a Hotel Property to assign to this Owner.', 'danger');
+      return;
+    }
     try {
-      const permPayload = Object.entries(nuPerms).map(([section_key, p]) => ({ section_key, ...p }));
+      const relevantKeys = new Set(
+        (nuRole === 'developer' ? DEV_PERMISSION_SECTIONS : ADMIN_PERMISSION_SECTIONS).map(s => s.key)
+      );
+      const permPayload = Object.entries(nuPerms)
+        .filter(([section_key]) => relevantKeys.has(section_key))
+        .map(([section_key, p]) => ({ section_key, ...p }));
+      if ((nuRole === 'admin' || nuRole === 'platform_team') && !permPayload.some(p => p.can_view)) {
+        showToast('Select at least one feature permission (View) for this Admin / Team account.', 'danger');
+        return;
+      }
       await api('/api/saas/superadmin/users', {
         method: 'POST',
         body: JSON.stringify({
           full_name: nuName,
           email: nuEmail,
           password: nuPass,
+          confirm_password: nuConfirmPass,
           role: nuRole,
           department: nuDept,
           hotel_id: nuRole === 'owner' && nuHotelId ? nuHotelId : null,
@@ -292,9 +355,10 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
           permissions: (nuRole === 'admin' || nuRole === 'platform_team' || nuRole === 'developer') ? permPayload : undefined,
         }),
       });
-      showToast(`Account "${nuName}" provisioned with assigned permissions`, 'success');
+      showToast(`Account "${nuName}" provisioned cleanly and ready to sign in`, 'success');
       setCreateUserModal(false);
-      setNuName(''); setNuEmail(''); setNuPass(''); setNuPerms(emptyPermDraft(false));
+      setNuName(''); setNuEmail(''); setNuPass(''); setNuConfirmPass(''); setNuHotelId(''); setNuCustomRole('');
+      setNuPerms(defaultPermDraftForRole(nuRole));
       loadData();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Account creation failed', 'danger');
@@ -329,14 +393,23 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
   const saveEditedPermissions = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!permTarget) return;
-    const permPayload = Object.entries(editPerms).map(([section_key, p]) => ({ section_key, ...p }));
-    await api(`/api/superadmin/admin-permissions/${permTarget.id}`, {
-      method: 'PUT',
-      body: JSON.stringify({ custom_role_name: editCustomRole, permissions: permPayload }),
-    });
-    showToast(`Saved permissions for ${permTarget.full_name}`, 'success');
-    setPermTarget(null);
-    loadData();
+    try {
+      const relevantKeys = new Set(
+        (permTarget.role === 'developer' ? DEV_PERMISSION_SECTIONS : ALL_PLATFORM_SECTIONS).map(s => s.key)
+      );
+      const permPayload = Object.entries(editPerms)
+        .filter(([section_key]) => relevantKeys.has(section_key))
+        .map(([section_key, p]) => ({ section_key, ...p }));
+      await api(`/api/superadmin/admin-permissions/${permTarget.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ custom_role_name: editCustomRole, permissions: permPayload }),
+      });
+      showToast(`Saved permissions for ${permTarget.full_name}`, 'success');
+      setPermTarget(null);
+      loadData();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save permissions', 'danger');
+    }
   };
 
   const openSubscriptionModal = async (h: SaDashboardData['hotels'][0], mode: 'extend' | 'reactivate') => {
@@ -487,6 +560,13 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
                 <div className="form-group"><label className="form-label">Owner Full Name *</label><input className="form-input" required placeholder="Owner full name" value={ownerName} onChange={e => setOwnerName(e.target.value)} /></div>
                 <div className="form-group"><label className="form-label">Owner Login Email *</label><input type="email" className="form-input" required placeholder="owner@hotel.com" value={ownerEmail} onChange={e => setOwnerEmail(e.target.value)} /></div>
                 <div className="form-group"><label className="form-label">Owner Initial Password (6+ chars) *</label><input type="password" className="form-input" required minLength={6} value={ownerPassword} onChange={e => setOwnerPassword(e.target.value)} /></div>
+                <div className="form-group">
+                  <label className="form-label">Confirm Initial Password *</label>
+                  <input type="password" className="form-input" required minLength={6} value={ownerConfirmPassword} onChange={e => setOwnerConfirmPassword(e.target.value)} />
+                  {ownerConfirmPassword && ownerPassword !== ownerConfirmPassword && (
+                    <span style={{ fontSize: '0.74rem', color: 'var(--color-danger)' }}>Passwords do not match</span>
+                  )}
+                </div>
                 <div className="form-group"><label className="form-label">Initial Clean Rooms (0–200)</label><input type="number" className="form-input" min={0} max={200} value={roomCount} onChange={e => setRoomCount(e.target.value)} /></div>
                 <div className="form-group"><label className="form-label">Subscription Plan</label>
                   <select className="form-select" value={planName} onChange={e => setPlanName(e.target.value)}>
@@ -611,15 +691,19 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
             </h3>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
               <input className="table-search-input" placeholder="Search name, email, role..." value={userFilter} onChange={e => setUserFilter(e.target.value)} />
-              {user?.role === 'super_admin' && (
+              {(user?.role === 'super_admin' || hasPlatformPerm('sa-owners', 'create') || hasPlatformPerm('sa-admins', 'create')) && (
                 <button
                   className="btn btn-gold btn-sm"
                   onClick={() => {
-                    setNuRole(focusSection === 'owners' ? 'owner' : 'admin');
+                    const defaultRole = focusSection === 'owners' ? 'owner' : 'admin';
+                    setNuRole(defaultRole);
+                    setNuPass('');
+                    setNuConfirmPass('');
+                    setNuPerms(defaultPermDraftForRole(defaultRole));
                     setCreateUserModal(true);
                   }}
                 >
-                  <Plus size={14} /> {focusSection === 'owners' ? 'Create Owner Account' : 'Create Admin / Team Account'}
+                  <Plus size={14} /> {focusSection === 'owners' ? 'Create Owner Account' : 'Create Admin / Developer / Owner'}
                 </button>
               )}
             </div>
@@ -644,32 +728,50 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
                         )}
                         {hasPlatformPerm('sa-owners', 'edit') && (
                           <>
-                            <button className="btn btn-outline btn-sm" onClick={() => { setEditUser(u); setEuName(u.full_name); setEuRole(u.role); setEuPass(''); }}>
+                            <button className="btn btn-outline btn-sm" onClick={() => { setEditUser(u); setEuName(u.full_name); setEuRole(u.role); setEuHotelId(u.hotel_id || ''); setEuPass(''); setEuConfirmPass(''); }}>
                               Edit
                             </button>
                             <button className="btn btn-outline btn-sm" onClick={async () => {
-                              await api(`/api/saas/superadmin/users/${u.id}`, { method: 'PATCH', body: JSON.stringify({ email_verified: !u.email_verified }) });
-                              loadData();
+                              try {
+                                await api(`/api/saas/superadmin/users/${u.id}`, { method: 'PATCH', body: JSON.stringify({ email_verified: !u.email_verified }) });
+                                showToast(u.email_verified ? 'Email marked unverified' : 'Email verified', 'success');
+                                loadData();
+                              } catch (err) {
+                                showToast(err instanceof Error ? err.message : 'Action failed', 'danger');
+                              }
                             }}>
                               {u.email_verified ? 'Unverify' : 'Verify'}
                             </button>
                             <button className="btn btn-outline btn-sm" onClick={async () => {
-                              await api(`/api/saas/superadmin/users/${u.id}/resend-verification`, { method: 'POST' });
-                              showToast(`Verification email processed for ${u.email}`, 'info');
+                              try {
+                                await api(`/api/saas/superadmin/users/${u.id}/resend-verification`, { method: 'POST' });
+                                showToast(`Verification email processed for ${u.email}`, 'info');
+                              } catch (err) {
+                                showToast(err instanceof Error ? err.message : 'Verification request failed', 'danger');
+                              }
                             }}>
                               <Mail size={12} />
                             </button>
                             {u.id !== user?.id && (
                               <>
                                 <button className="btn btn-outline btn-sm" onClick={async () => {
-                                  await api(`/api/saas/superadmin/users/${u.id}`, { method: 'PATCH', body: JSON.stringify({ status: u.status === 'active' ? 'suspended' : 'active' }) });
-                                  loadData();
+                                  try {
+                                    await api(`/api/saas/superadmin/users/${u.id}`, { method: 'PATCH', body: JSON.stringify({ status: u.status === 'active' ? 'suspended' : 'active' }) });
+                                    showToast(`Account ${u.status === 'active' ? 'suspended' : 'activated'}`, 'success');
+                                    loadData();
+                                  } catch (err) {
+                                    showToast(err instanceof Error ? err.message : 'Status update failed', 'danger');
+                                  }
                                 }}>
                                   <Ban size={12} /> {u.status === 'active' ? 'Suspend' : 'Activate'}
                                 </button>
                                 <button className="btn btn-outline btn-sm" onClick={async () => {
-                                  await api(`/api/superadmin/users/${u.id}/force-logout`, { method: 'POST' });
-                                  showToast(`Active session revoked for ${u.email}`, 'info');
+                                  try {
+                                    await api(`/api/superadmin/users/${u.id}/force-logout`, { method: 'POST' });
+                                    showToast(`Active session revoked for ${u.email}`, 'info');
+                                  } catch (err) {
+                                    showToast(err instanceof Error ? err.message : 'Force logout failed', 'danger');
+                                  }
                                 }}>
                                   Force Logout
                                 </button>
@@ -680,8 +782,13 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
                         {hasPlatformPerm('sa-owners', 'delete') && u.id !== user?.id && (
                           <button className="btn btn-outline btn-sm" style={{ color: 'var(--color-danger)' }} onClick={async () => {
                             if (!confirm(`Delete account ${u.email}?`)) return;
-                            await api(`/api/saas/superadmin/users/${u.id}`, { method: 'DELETE' });
-                            loadData();
+                            try {
+                              await api(`/api/saas/superadmin/users/${u.id}`, { method: 'DELETE' });
+                              showToast(`Deleted account ${u.email}`, 'success');
+                              loadData();
+                            } catch (err) {
+                              showToast(err instanceof Error ? err.message : 'Delete failed', 'danger');
+                            }
                           }}>
                             <Trash2 size={12} />
                           </button>
@@ -937,34 +1044,52 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
         </div>
       )}
 
-      {/* Create Admin / Owner / Team Account WITH Permission Selection */}
+      {/* Create Admin / Owner / Team / Developer Account WITH Confirm Password & Permission Selection */}
       {createUserModal && (
         <div className="modal-overlay" role="dialog" aria-modal="true">
           <div className="modal-card modal-lg">
             <div className="modal-header">
-              <h3 className="modal-title">Create Platform Admin / Team / Owner Account</h3>
+              <h3 className="modal-title">Create Platform Admin / Developer / Owner Account</h3>
               <button className="modal-close-btn" onClick={() => setCreateUserModal(false)}><X size={16} /></button>
             </div>
             <form onSubmit={handleCreateUserWithPerms} className="modal-body" style={{ display: 'grid', gap: 12 }}>
               <div className="modal-grid-2">
                 <div className="form-group"><label className="form-label">Full Name *</label><input className="form-input" required value={nuName} onChange={e => setNuName(e.target.value)} /></div>
-                <div className="form-group"><label className="form-label">Email *</label><input type="email" className="form-input" required value={nuEmail} onChange={e => setNuEmail(e.target.value)} /></div>
-                <div className="form-group"><label className="form-label">Password (6+ chars) *</label><input type="password" className="form-input" required minLength={6} value={nuPass} onChange={e => setNuPass(e.target.value)} /></div>
+                <div className="form-group"><label className="form-label">Login Email *</label><input type="email" className="form-input" required value={nuEmail} onChange={e => setNuEmail(e.target.value)} /></div>
+                <div className="form-group"><label className="form-label">Initial Password (6+ chars) *</label><input type="password" className="form-input" required minLength={6} value={nuPass} onChange={e => setNuPass(e.target.value)} /></div>
+                <div className="form-group">
+                  <label className="form-label">Confirm Initial Password *</label>
+                  <input type="password" className="form-input" required minLength={6} value={nuConfirmPass} onChange={e => setNuConfirmPass(e.target.value)} />
+                  {nuConfirmPass && nuPass !== nuConfirmPass && (
+                    <span style={{ fontSize: '0.74rem', color: 'var(--color-danger)' }}>Passwords do not match</span>
+                  )}
+                </div>
                 <div className="form-group"><label className="form-label">Role *</label>
-                  <select className="form-select" value={nuRole} onChange={e => setNuRole(e.target.value as typeof nuRole)}>
+                  <select
+                    className="form-select"
+                    value={nuRole}
+                    onChange={e => {
+                      const next = e.target.value as typeof nuRole;
+                      setNuRole(next);
+                      setNuPerms(defaultPermDraftForRole(next));
+                      if (next === 'developer') setNuDept('Engineering');
+                      else if (next === 'owner') setNuDept('Ownership');
+                      else setNuDept('Platform Operations');
+                    }}
+                  >
                     <option value="admin">Platform Admin (Custom Permissions)</option>
                     <option value="platform_team">Platform Team Member</option>
                     <option value="owner">Hotel Owner</option>
                     <option value="developer">System Developer</option>
-                    <option value="super_admin">Super Admin</option>
+                    {user?.role === 'super_admin' && <option value="super_admin">Super Admin</option>}
                   </select>
                 </div>
                 <div className="form-group"><label className="form-label">Department / Custom Role Label</label><input className="form-input" value={nuCustomRole || nuDept} onChange={e => { setNuCustomRole(e.target.value); setNuDept(e.target.value); }} /></div>
                 {nuRole === 'owner' && (
-                  <div className="form-group"><label className="form-label">Assign Hotel</label>
-                    <select className="form-select" value={nuHotelId} onChange={e => setNuHotelId(e.target.value)}>
+                  <div className="form-group col-span-2"><label className="form-label">Assign Hotel Property *</label>
+                    <select className="form-select" required value={nuHotelId} onChange={e => setNuHotelId(e.target.value)}>
                       <option value="">Select Property</option>
-                      {hotels.map(h => <option key={h.id} value={h.id}>{h.hotel_name}</option>)}
+                      {hotels.map(h => <option key={h.id} value={h.id}>{h.hotel_name} ({h.id})</option>)}
                     </select>
                   </div>
                 )}
@@ -973,8 +1098,11 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
               {(nuRole === 'admin' || nuRole === 'platform_team' || nuRole === 'developer') && (
                 <div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 6 }}>
-                    <strong style={{ fontSize: '0.84rem' }}>Assign Exact Permissions (Only checked options are accessible)</strong>
+                    <strong style={{ fontSize: '0.84rem' }}>
+                      {nuRole === 'developer' ? 'Developer Console Permissions (Pre-selected for full Dev Panel)' : 'Assign Exact Admin Permissions (Only checked options are accessible)'}
+                    </strong>
                     <div style={{ display: 'flex', gap: 6 }}>
+                      <button type="button" className="btn btn-outline btn-sm" onClick={() => setNuPerms(defaultPermDraftForRole(nuRole))}>Recommended</button>
                       <button type="button" className="btn btn-outline btn-sm" onClick={() => setNuPerms(emptyPermDraft(true))}>Allow All</button>
                       <button type="button" className="btn btn-outline btn-sm" onClick={() => setNuPerms(emptyPermDraft(false))}>Clear All</button>
                     </div>
@@ -983,7 +1111,7 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
                     <table className="data-table">
                       <thead><tr><th>Feature Module</th><th>View</th><th>Create</th><th>Edit</th><th>Delete</th><th>Approve</th></tr></thead>
                       <tbody>
-                        {ADMIN_PERMISSION_SECTIONS.map(sec => (
+                        {(nuRole === 'developer' ? DEV_PERMISSION_SECTIONS : ADMIN_PERMISSION_SECTIONS).map(sec => (
                           <tr key={sec.key}>
                             <td>{sec.label}</td>
                             {(['can_view', 'can_create', 'can_edit', 'can_delete', 'can_approve'] as const).map(act => (
@@ -1032,7 +1160,7 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
                 <table className="data-table">
                   <thead><tr><th>Feature Module</th><th>View</th><th>Create</th><th>Edit</th><th>Delete</th><th>Approve</th></tr></thead>
                   <tbody>
-                    {ADMIN_PERMISSION_SECTIONS.map(sec => (
+                    {(permTarget.role === 'developer' ? DEV_PERMISSION_SECTIONS : ADMIN_PERMISSION_SECTIONS).map(sec => (
                       <tr key={sec.key}>
                         <td>{sec.label}</td>
                         {(['can_view', 'can_create', 'can_edit', 'can_delete', 'can_approve'] as const).map(act => (
@@ -1066,11 +1194,15 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
             <form
               onSubmit={async e => {
                 e.preventDefault();
-                await api(`/api/saas/superadmin/hotels/${editHotel.id}`, { method: 'PATCH', body: JSON.stringify({ hotel_name: ehName, branch_name: ehBranch, plan: ehPlan }) });
-                if (ehDomain) await api(`/api/superadmin/properties/${editHotel.id}/lifecycle`, { method: 'PATCH', body: JSON.stringify({ white_label_domain: ehDomain }) });
-                showToast('Property updated', 'success');
-                setEditHotel(null);
-                loadData();
+                try {
+                  await api(`/api/saas/superadmin/hotels/${editHotel.id}`, { method: 'PATCH', body: JSON.stringify({ hotel_name: ehName, branch_name: ehBranch, plan: ehPlan }) });
+                  if (ehDomain) await api(`/api/superadmin/properties/${editHotel.id}/lifecycle`, { method: 'PATCH', body: JSON.stringify({ white_label_domain: ehDomain }) });
+                  showToast('Property updated', 'success');
+                  setEditHotel(null);
+                  loadData();
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : 'Property update failed', 'danger');
+                }
               }}
               className="modal-body"
             >
@@ -1092,20 +1224,63 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
             <form
               onSubmit={async e => {
                 e.preventDefault();
-                await api(`/api/saas/superadmin/users/${editUser.id}`, { method: 'PATCH', body: JSON.stringify({ full_name: euName, role: euRole, ...(euPass.length >= 6 ? { password: euPass } : {}) }) });
-                showToast('Account updated', 'success');
-                setEditUser(null);
-                loadData();
+                if (euPass) {
+                  if (euPass.length < 6) {
+                    showToast('Reset password must be at least 6 characters.', 'danger');
+                    return;
+                  }
+                  if (euPass !== euConfirmPass) {
+                    showToast('Reset password and confirm password do not match.', 'danger');
+                    return;
+                  }
+                }
+                try {
+                  await api(`/api/saas/superadmin/users/${editUser.id}`, {
+                    method: 'PATCH',
+                    body: JSON.stringify({
+                      full_name: euName,
+                      role: euRole,
+                      hotel_id: euRole === 'owner' ? (euHotelId || null) : null,
+                      ...(euPass.length >= 6 ? { password: euPass, confirm_password: euConfirmPass } : {}),
+                    }),
+                  });
+                  showToast('Account updated cleanly', 'success');
+                  setEditUser(null);
+                  loadData();
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : 'Account update failed', 'danger');
+                }
               }}
               className="modal-body"
             >
               <div className="form-group"><label className="form-label">Full Name</label><input className="form-input" required value={euName} onChange={e => setEuName(e.target.value)} /></div>
               <div className="form-group"><label className="form-label">Role</label>
                 <select className="form-select" value={euRole} onChange={e => setEuRole(e.target.value)}>
-                  <option value="owner">Hotel Owner</option><option value="admin">Platform Admin</option><option value="platform_team">Platform Team</option><option value="developer">Developer</option><option value="super_admin">Super Admin</option>
+                  <option value="owner">Hotel Owner</option>
+                  <option value="admin">Platform Admin</option>
+                  <option value="platform_team">Platform Team</option>
+                  <option value="developer">Developer</option>
+                  {user?.role === 'super_admin' && <option value="super_admin">Super Admin</option>}
                 </select>
               </div>
+              {euRole === 'owner' && (
+                <div className="form-group"><label className="form-label">Assigned Hotel Property</label>
+                  <select className="form-select" value={euHotelId} onChange={e => setEuHotelId(e.target.value)}>
+                    <option value="">Select Property</option>
+                    {hotels.map(h => <option key={h.id} value={h.id}>{h.hotel_name}</option>)}
+                  </select>
+                </div>
+              )}
               <div className="form-group"><label className="form-label">Reset Password (optional, 6+ chars)</label><input type="password" className="form-input" value={euPass} onChange={e => setEuPass(e.target.value)} /></div>
+              {euPass && (
+                <div className="form-group">
+                  <label className="form-label">Confirm Reset Password *</label>
+                  <input type="password" className="form-input" value={euConfirmPass} onChange={e => setEuConfirmPass(e.target.value)} />
+                  {euConfirmPass && euPass !== euConfirmPass && (
+                    <span style={{ fontSize: '0.74rem', color: 'var(--color-danger)' }}>Passwords do not match</span>
+                  )}
+                </div>
+              )}
               <div className="modal-footer"><button type="button" className="btn btn-outline" onClick={() => setEditUser(null)}>Cancel</button><button type="submit" className="btn btn-gold">Save Account</button></div>
             </form>
           </div>
