@@ -33,10 +33,13 @@ export function QuickModals({ activeModal, rooms, businessDate, onClose, onSucce
   const [busy, setBusy] = useState(false);
 
   // Reservation state
+  const roomCategories = Array.from(
+    new Map(rooms.map(r => [r.type, r.tariff])).entries()
+  ).map(([type, tariff]) => ({ type, tariff }));
   const [resName, setResName] = useState('');
   const [resPhone, setResPhone] = useState('');
   const [resEmail, setResEmail] = useState('');
-  const [resCat, setResCat] = useState('Deluxe Heritage');
+  const [resCat, setResCat] = useState('');
   const [resIn, setResIn] = useState(businessDate);
   const [resOut, setResOut] = useState(addOneDay(businessDate));
   const [resSource, setResSource] = useState('Direct Web');
@@ -51,7 +54,7 @@ export function QuickModals({ activeModal, rooms, businessDate, onClose, onSucce
   const [wkRoom, setWkRoom] = useState('');
   const [wkNights, setWkNights] = useState('1');
   const [wkMode, setWkMode] = useState('UPI');
-  const [wkPaid, setWkPaid] = useState('4500');
+  const [wkPaid, setWkPaid] = useState('');
 
   // Guest state
   const [gName, setGName] = useState('');
@@ -61,9 +64,9 @@ export function QuickModals({ activeModal, rooms, businessDate, onClose, onSucce
 
   // Invoice state
   const [invRoom, setInvRoom] = useState('');
-  const [invRoomAmt, setInvRoomAmt] = useState('4500');
-  const [invFbAmt, setInvFbAmt] = useState('850');
-  const [invOtherAmt, setInvOtherAmt] = useState('350');
+  const [invRoomAmt, setInvRoomAmt] = useState('');
+  const [invFbAmt, setInvFbAmt] = useState('0');
+  const [invOtherAmt, setInvOtherAmt] = useState('0');
   const [invGstRate, setInvGstRate] = useState('12');
   const [invMode, setInvMode] = useState('UPI');
 
@@ -76,7 +79,7 @@ export function QuickModals({ activeModal, rooms, businessDate, onClose, onSucce
   // HK task state
   const [hkRoom, setHkRoom] = useState('');
   const [hkType, setHkType] = useState('Post Checkout Full Clean');
-  const [hkStaff, setHkStaff] = useState('Housekeeping Attendant');
+  const [hkStaff, setHkStaff] = useState('');
   const [hkPriority, setHkPriority] = useState('Normal');
 
   useEffect(() => {
@@ -85,6 +88,9 @@ export function QuickModals({ activeModal, rooms, businessDate, onClose, onSucce
   }, [businessDate]);
 
   useEffect(() => {
+    if (activeModal === 'new-reservation' && roomCategories.length > 0 && !resCat) {
+      setResCat(roomCategories[0].type);
+    }
     if (activeModal === 'walkin-checkin' && availRooms.length > 0 && !wkRoom) {
       setWkRoom(availRooms[0].number);
       setWkPaid(String(availRooms[0].tariff));
@@ -98,7 +104,7 @@ export function QuickModals({ activeModal, rooms, businessDate, onClose, onSucce
       const dirty = rooms.find(r => r.status === 'dirty') || rooms[0];
       setHkRoom(dirty.number);
     }
-  }, [activeModal, availRooms, occupiedRooms, rooms, wkRoom, invRoom, hkRoom]);
+  }, [activeModal, availRooms, occupiedRooms, rooms, roomCategories, resCat, wkRoom, invRoom, hkRoom]);
 
   if (!activeModal) return null;
 
@@ -292,11 +298,16 @@ export function QuickModals({ activeModal, rooms, businessDate, onClose, onSucce
               </div>
               <div className="form-group">
                 <label className="form-label">Room Category *</label>
-                <select className="form-select" value={resCat} onChange={e => setResCat(e.target.value)}>
-                  <option value="Deluxe Heritage">Deluxe Heritage (₹4,500/nt)</option>
-                  <option value="Executive Club">Executive Club (₹5,800/nt)</option>
-                  <option value="Royal Suite">Royal Suite (₹8,500/nt)</option>
-                  <option value="Maharaja Presidential Villa">Maharaja Presidential Villa (₹18,000/nt)</option>
+                <select className="form-select" required value={resCat} onChange={e => setResCat(e.target.value)}>
+                  {roomCategories.length === 0 ? (
+                    <option value="">No rooms configured yet</option>
+                  ) : (
+                    roomCategories.map(c => (
+                      <option key={c.type} value={c.type}>
+                        {c.type} ({formatINR(c.tariff)}/nt)
+                      </option>
+                    ))
+                  )}
                 </select>
               </div>
               <div className="form-group">

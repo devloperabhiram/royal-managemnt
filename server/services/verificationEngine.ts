@@ -49,6 +49,12 @@ export function validateAadhaarVerhoeff(raw: string): boolean {
   return c === 0;
 }
 
+const INDIAN_RTO_STATE_CODES = new Set([
+  'AN', 'AP', 'AR', 'AS', 'BR', 'CG', 'CH', 'DD', 'DL', 'DN', 'GA', 'GJ', 'HP', 'HR',
+  'JH', 'JK', 'KA', 'KL', 'LA', 'LD', 'MH', 'ML', 'MN', 'MP', 'MZ', 'NL', 'OD', 'OR',
+  'PB', 'PY', 'RJ', 'SK', 'TN', 'TR', 'TS', 'UA', 'UK', 'UP', 'WB',
+]);
+
 export function validateGovtIdFormat(idType: string, idNumber: string): { valid: boolean; normalized: string; error?: string } {
   const normalized = normalizeIdNumber(idType, idNumber);
   if (!normalized) {
@@ -66,16 +72,32 @@ export function validateGovtIdFormat(idType: string, idNumber: string): { valid:
   }
 
   if (idType === 'Passport') {
-    if (!/^[A-PR-WY][1-9]\d{6}[1-9]$/.test(normalized)) {
-      return { valid: false, normalized, error: 'Invalid Indian Passport format (expected letter + 7 digits, e.g. Z1234567).' };
+    const m = /^([A-PR-WYZ])(\d{7})$/.exec(normalized);
+    if (!m || /^(\d)\1{6}$/.test(m[2]) || m[2] === '0000000') {
+      return { valid: false, normalized, error: 'Invalid Indian Passport format (expected 1 valid letter + 7 digits, e.g. Z1234567).' };
     }
     return { valid: true, normalized };
   }
 
   if (idType === 'Driving License') {
     const compact = normalized.replace(/[-/]/g, '');
-    if (!/^[A-Z]{2}\d{2}(19|20)\d{2}\d{7}$/.test(compact)) {
-      return { valid: false, normalized, error: 'Invalid Indian Driving Licence format (expected e.g. MH1420180012345 or RJ-14-20190012345).' };
+    const m = /^([A-Z]{2})(\d{2})((?:19|20)\d{2})(\d{6,7})$/.exec(compact);
+    const yr = m ? Number(m[3]) : 0;
+    const maxYr = new Date().getUTCFullYear();
+    if (!m || !INDIAN_RTO_STATE_CODES.has(m[1]) || yr < 1950 || yr > maxYr || /^0+$/.test(m[4])) {
+      return {
+        valid: false,
+        normalized,
+        error: 'Invalid Indian Driving Licence format (expected valid State code + RTO + Year + 6/7 digits, e.g. MH1420180012345).',
+      };
+    }
+    return { valid: true, normalized: compact };
+  }
+
+  if (idType === 'Voter ID (EPIC)') {
+    const m = /^([A-Z]{3})(\d{7})$/.exec(normalized);
+    if (!m || m[2] === '0000000' || /^(\d)\1{6}$/.test(m[2])) {
+      return { valid: false, normalized, error: 'Invalid Voter ID (EPIC) format (expected 3 letters + 7 digits, e.g. ABC1234567).' };
     }
     return { valid: true, normalized };
   }

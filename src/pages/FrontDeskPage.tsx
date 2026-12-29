@@ -22,7 +22,7 @@ export function FrontDeskPage({ onOpenModal, onOpenFolio }: Props) {
   // Room move modal
   const [moveRes, setMoveRes] = useState<Reservation | null>(null);
   const [moveRoom, setMoveRoom] = useState('');
-  const [moveReason, setMoveReason] = useState('Guest Upgrade / View Request');
+  const [moveReason, setMoveReason] = useState('');
 
   // Check-in ID capture & verification modal
   const [checkinRes, setCheckinRes] = useState<Reservation | null>(null);

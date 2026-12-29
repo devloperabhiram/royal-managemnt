@@ -167,7 +167,11 @@ verificationRouter.post('/identity', async (req, res) => {
   }
 
   // --- PATH B: MANUAL GOVT ID CHECK (FORMAT / CHECKSUM / OPTIONAL EXTERNAL KYC / 18+ AGE) ---
-  const selectedType = (id_type || 'Aadhaar Card').trim();
+  const selectedType = (id_type || '').trim();
+  if (!selectedType) {
+    res.status(400).json({ verified: false, error: 'Please select a valid Govt ID Proof Type.' });
+    return;
+  }
   const formatCheck = validateGovtIdFormat(selectedType, id_number || '');
   if (!formatCheck.valid) {
     res.status(400).json({ verified: false, error: formatCheck.error });
@@ -232,15 +236,16 @@ verificationRouter.post('/identity', async (req, res) => {
     return;
   }
 
-  // Free Mode: Format + UIDAI Verhoeff Checksum (Aadhaar) + 18+ Age Check ONLY (honestly labeled)
+  // Free Mode: Format + UIDAI Verhoeff Checksum (Aadhaar) + 18+ Age Check ONLY (never falsifies verified=true)
   res.json({
-    verified: true,
+    verified: false,
+    formatAndAgeValid: true,
     cryptographicallyVerified: false,
     verificationScope: 'FORMAT_AND_AGE_ONLY',
     verificationLabel:
       selectedType === 'Aadhaar Card'
-        ? 'Verhoeff Checksum & 18+ Age Verified (Govt server sync requires Secure QR + UIDAI .cer or licensed KYC API)'
-        : `${selectedType} Format & 18+ Age Verified (Live Govt server check requires licensed KYC API)`,
+        ? 'Format, Verhoeff Checksum & 18+ Age Validated (Not UIDAI-signed — scan Aadhaar Secure QR or connect KYC API for official verification)'
+        : `${selectedType} Official Format & 18+ Age Validated (Live Govt API not configured)`,
     lockFields: true,
     age: ageCheck.age,
     autofill: {

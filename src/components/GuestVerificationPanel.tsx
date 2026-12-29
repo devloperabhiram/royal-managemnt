@@ -1,6 +1,19 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import jsQR from 'jsqr';
-import { ShieldCheck, ShieldAlert, Lock, Camera, Upload, MapPin, Search, CheckCircle2, XCircle, RotateCcw } from 'lucide-react';
+import {
+  ShieldCheck,
+  ShieldAlert,
+  Lock,
+  Camera,
+  Upload,
+  MapPin,
+  Search,
+  CheckCircle2,
+  XCircle,
+  RotateCcw,
+  RefreshCw,
+  Flashlight,
+} from 'lucide-react';
 import { api } from '../api/client.ts';
 
 export interface GuestVerificationState {
@@ -15,6 +28,7 @@ export interface GuestVerificationState {
   district: string;
   state: string;
   verified: boolean;
+  formatAndAgeValid: boolean;
   cryptographicallyVerified: boolean;
   verificationScope: string;
   verificationLabel: string;
@@ -37,6 +51,7 @@ interface PincodePlace {
 
 interface VerifyResponse {
   verified: boolean;
+  formatAndAgeValid?: boolean;
   cryptographicallyVerified?: boolean;
   verificationScope?: string;
   verificationLabel?: string;
@@ -72,6 +87,10 @@ interface VerifyResponse {
   };
 }
 
+interface BarcodeDetectorLike {
+  detect(source: ImageBitmapSource): Promise<Array<{ rawValue?: string }>>;
+}
+
 interface Props {
   value: GuestVerificationState;
   onChange: React.Dispatch<React.SetStateAction<GuestVerificationState>>;
@@ -81,7 +100,7 @@ interface Props {
 export function createEmptyVerificationState(initialName = ''): GuestVerificationState {
   return {
     fullName: initialName,
-    idType: 'Aadhaar Card',
+    idType: '',
     idNumber: '',
     dob: '',
     gender: '',
@@ -91,6 +110,7 @@ export function createEmptyVerificationState(initialName = ''): GuestVerificatio
     district: '',
     state: '',
     verified: false,
+    formatAndAgeValid: false,
     cryptographicallyVerified: false,
     verificationScope: '',
     verificationLabel: '',
@@ -101,6 +121,39 @@ export function createEmptyVerificationState(initialName = ''): GuestVerificatio
   };
 }
 
+function getNativeBarcodeDetector(): BarcodeDetectorLike | null {
+  try {
+    const Ctor = (window as unknown as { BarcodeDetector?: new (opts?: { formats: string[] }) => BarcodeDetectorLike })
+      .BarcodeDetector;
+    if (!Ctor) return null;
+    return new Ctor({ formats: ['qr_code'] });
+  } catch {
+    return null;
+  }
+}
+
+function decodeCanvasWithJsQr(canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D): string | null {
+  const w = canvas.width;
+  const h = canvas.height;
+  if (!w || !h) return null;
+
+  const full = ctx.getImageData(0, 0, w, h);
+  const resFull = jsQR(full.data, w, h, { inversionAttempts: 'attemptBoth' });
+  if (resFull?.data) return resFull.data;
+
+  // Center crop fallback for dense Aadhaar Secure QRs inside large frames
+  const cropW = Math.floor(w * 0.68);
+  const cropH = Math.floor(h * 0.68);
+  if (cropW >= 180 && cropH >= 180) {
+    const startX = Math.floor((w - cropW) / 2);
+    const startY = Math.floor((h - cropH) / 2);
+    const cropped = ctx.getImageData(startX, startY, cropW, cropH);
+    const resCrop = jsQR(cropped.data, cropW, cropH, { inversionAttempts: 'attemptBoth' });
+    if (resCrop?.data) return resCrop.data;
+  }
+  return null;
+}
+
 export function GuestVerificationPanel({ value, onChange, allowNameInput = true }: Props) {
   const [mode, setMode] = useState<'qr' | 'manual'>('qr');
   const [qrInput, setQrInput] = useState('');
@@ -108,11 +161,20 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
   const [verifyError, setVerifyError] = useState('');
   const [verifyNotice, setVerifyNotice] = useState('');
 
-  // Camera scanning
+  // Real-time Phone & Webcam Camera state
   const [scanning, setScanning] = useState(false);
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [cameras, setCameras] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState('');
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
+  const [scanStatusText, setScanStatusText] = useState('Initializing camera...');
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
+  const detectorRef = useRef<BarcodeDetectorLike | null>(null);
+  const decodeBusyRef = useRef(false);
 
   // Pincode state
   const [pinLoading, setPinLoading] = useState(false);
@@ -130,6 +192,8 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
       for (const track of streamRef.current.getTracks()) track.stop();
       streamRef.current = null;
     }
+    setTorchOn(false);
+    setTorchSupported(false);
     setScanning(false);
   }, []);
 
@@ -163,6 +227,7 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
           onChange(prev => ({
             ...prev,
             verified: false,
+            formatAndAgeValid: false,
             locked: false,
             ageRevoked: true,
             ageRevokeReason: data.error || 'Age not enough to check-in (minimum 18 years required). Check-in revoked.',
@@ -172,7 +237,8 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
           return;
         }
 
-        if (!res.ok || !data.verified) {
+        const isAccepted = res.ok && (data.verified || data.formatAndAgeValid);
+        if (!isAccepted) {
           if (data.parsedPreview) {
             const p = data.parsedPreview;
             onChange(prev => ({
@@ -188,6 +254,7 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
               district: p.district || prev.district,
               state: p.state || prev.state,
               verified: false,
+              formatAndAgeValid: false,
               cryptographicallyVerified: false,
               locked: false,
               ageRevoked: false,
@@ -211,16 +278,17 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
           postOffice: af.post_office || prev.postOffice,
           district: af.district || prev.district,
           state: af.state || prev.state,
-          verified: true,
+          verified: Boolean(data.verified),
+          formatAndAgeValid: Boolean(data.formatAndAgeValid || data.verified),
           cryptographicallyVerified: Boolean(data.cryptographicallyVerified),
           verificationScope: data.verificationScope || '',
-          verificationLabel: data.verificationLabel || 'Verified',
+          verificationLabel: data.verificationLabel || '',
           locked: Boolean(data.lockFields ?? true),
           ageRevoked: false,
           ageRevokeReason: '',
           age: data.age ?? prev.age,
         }));
-        setVerifyNotice(data.verificationLabel || 'Identity verified and locked.');
+        setVerifyNotice(data.verificationLabel || 'Validated and locked.');
       } catch (err) {
         setVerifyError(err instanceof Error ? err.message : 'Verification request failed');
       } finally {
@@ -230,31 +298,205 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
     [value.fullName, value.idType, value.idNumber, value.dob, onChange]
   );
 
+  // Start / restart live camera stream
+  const openCameraStream = useCallback(
+    async (opts?: { deviceId?: string; facing?: 'environment' | 'user' }) => {
+      setVerifyError('');
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setVerifyError('Real-time camera requires HTTPS (or localhost) and a modern browser.');
+        return;
+      }
+
+      if (streamRef.current) {
+        for (const t of streamRef.current.getTracks()) t.stop();
+        streamRef.current = null;
+      }
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+
+      const targetFacing = opts?.facing ?? facingMode;
+      const targetDevice = opts?.deviceId ?? selectedDeviceId;
+
+      const videoConstraints: MediaTrackConstraints = targetDevice
+        ? { deviceId: { exact: targetDevice }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+        : { facingMode: { ideal: targetFacing }, width: { ideal: 1920 }, height: { ideal: 1080 } };
+
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+      } catch {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        } catch {
+          setVerifyError('Camera permission denied or no camera available on this device.');
+          setScanning(false);
+          return;
+        }
+      }
+
+      streamRef.current = stream;
+
+      const track = stream.getVideoTracks()[0];
+      if (track) {
+        const caps = (track.getCapabilities?.() as { torch?: boolean } | undefined) || {};
+        setTorchSupported(Boolean(caps.torch));
+        setTorchOn(false);
+      }
+
+      try {
+        const allDevs = await navigator.mediaDevices.enumerateDevices();
+        setCameras(allDevs.filter(d => d.kind === 'videoinput'));
+      } catch {
+        // Ignore device enumeration failure
+      }
+
+      setScanStatusText('Camera active — hold Aadhaar Secure QR steady inside the frame');
+      setScanning(true);
+    },
+    [facingMode, selectedDeviceId]
+  );
+
+  // Attach MediaStream once <video> element mounts and run real-time dual QR loop
+  useEffect(() => {
+    if (!scanning || !videoRef.current || !streamRef.current) return;
+
+    const videoEl = videoRef.current;
+    videoEl.srcObject = streamRef.current;
+    void videoEl.play().catch(() => {});
+
+    detectorRef.current = getNativeBarcodeDetector();
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    let active = true;
+    let lastScanAt = 0;
+
+    const scanFrame = async (now: number) => {
+      if (!active || !streamRef.current) return;
+
+      if (videoEl.readyState >= videoEl.HAVE_CURRENT_DATA && videoEl.videoWidth > 0 && now - lastScanAt >= 90 && !decodeBusyRef.current) {
+        lastScanAt = now;
+        decodeBusyRef.current = true;
+        try {
+          let qrText: string | null = null;
+
+          // 1. Hardware BarcodeDetector first (best for dense Aadhaar Secure QR on Android/Chrome)
+          if (detectorRef.current) {
+            try {
+              const detected = await detectorRef.current.detect(videoEl);
+              if (detected.length > 0 && detected[0].rawValue) {
+                qrText = detected[0].rawValue;
+              }
+            } catch {
+              // Fall back to jsQR
+            }
+          }
+
+          // 2. Universal jsQR fallback (iOS Safari / Firefox / Desktop)
+          if (!qrText && ctx) {
+            const vw = videoEl.videoWidth;
+            const vh = videoEl.videoHeight;
+            const scale = vw > 1280 ? 1280 / vw : 1;
+            canvas.width = Math.round(vw * scale);
+            canvas.height = Math.round(vh * scale);
+            ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+            qrText = decodeCanvasWithJsQr(canvas, ctx);
+          }
+
+          if (qrText) {
+            active = false;
+            stopCamera();
+            setQrInput(qrText);
+            void applyVerificationResult({ mode: 'qr', qr_payload: qrText });
+            return;
+          }
+        } finally {
+          decodeBusyRef.current = false;
+        }
+      }
+
+      if (active) {
+        rafRef.current = requestAnimationFrame(scanFrame);
+      }
+    };
+
+    rafRef.current = requestAnimationFrame(scanFrame);
+    return () => {
+      active = false;
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [scanning, stopCamera, applyVerificationResult]);
+
+  const toggleTorch = async () => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track) return;
+    const next = !torchOn;
+    try {
+      await track.applyConstraints({ advanced: [{ torch: next } as MediaTrackConstraintSet] });
+      setTorchOn(next);
+    } catch {
+      setVerifyError('Flashlight control is not supported by this camera.');
+    }
+  };
+
+  const switchFacingCamera = () => {
+    const nextFacing = facingMode === 'environment' ? 'user' : 'environment';
+    setFacingMode(nextFacing);
+    setSelectedDeviceId('');
+    void openCameraStream({ facing: nextFacing, deviceId: '' });
+  };
+
   const decodeImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setVerifyError('');
     const img = new Image();
     const url = URL.createObjectURL(file);
-    img.onload = () => {
+    img.onload = async () => {
       try {
+        const detector = getNativeBarcodeDetector();
+        if (detector) {
+          try {
+            const detected = await detector.detect(img);
+            if (detected.length > 0 && detected[0].rawValue) {
+              setQrInput(detected[0].rawValue);
+              void applyVerificationResult({ mode: 'qr', qr_payload: detected[0].rawValue });
+              return;
+            }
+          } catch {
+            // Fall back to jsQR multi-scale pass
+          }
+        }
+
         const canvas = document.createElement('canvas');
-        canvas.width = img.width;
-        canvas.height = img.height;
-        const ctx = canvas.getContext('2d');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (!ctx) {
           setVerifyError('Unable to initialize image canvas.');
           return;
         }
-        ctx.drawImage(img, 0, 0);
-        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const code = jsQR(imageData.data, imageData.width, imageData.height);
-        if (!code || !code.data) {
-          setVerifyError('No QR code detected in uploaded image. Try a clearer crop of the Aadhaar QR.');
+
+        const maxDim = Math.max(img.width, img.height);
+        const targetWidths = maxDim > 1600 ? [1600, 1000] : [maxDim];
+        let found: string | null = null;
+        for (const target of targetWidths) {
+          const scale = target / maxDim;
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          found = decodeCanvasWithJsQr(canvas, ctx);
+          if (found) break;
+        }
+
+        if (!found) {
+          setVerifyError('No QR code detected in uploaded image. Crop closely around the Aadhaar Secure QR and try again.');
           return;
         }
-        setQrInput(code.data);
-        void applyVerificationResult({ mode: 'qr', qr_payload: code.data });
+        setQrInput(found);
+        void applyVerificationResult({ mode: 'qr', qr_payload: found });
       } finally {
         URL.revokeObjectURL(url);
       }
@@ -265,47 +507,6 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
     };
     img.src = url;
     e.target.value = '';
-  };
-
-  const startCameraScan = async () => {
-    setVerifyError('');
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setVerifyError('Camera access is not supported in this browser. Upload the QR image or paste QR data instead.');
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
-      streamRef.current = stream;
-      setScanning(true);
-      setTimeout(() => {
-        if (!videoRef.current) return;
-        videoRef.current.srcObject = stream;
-        void videoRef.current.play();
-
-        const canvas = document.createElement('canvas');
-        const ctx = canvas.getContext('2d');
-        const tick = () => {
-          if (!videoRef.current || !streamRef.current || !ctx) return;
-          if (videoRef.current.readyState === videoRef.current.HAVE_ENOUGH_DATA) {
-            canvas.width = videoRef.current.videoWidth;
-            canvas.height = videoRef.current.videoHeight;
-            ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
-            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-            const code = jsQR(imgData.data, imgData.width, imgData.height);
-            if (code?.data) {
-              stopCamera();
-              setQrInput(code.data);
-              void applyVerificationResult({ mode: 'qr', qr_payload: code.data });
-              return;
-            }
-          }
-          rafRef.current = requestAnimationFrame(tick);
-        };
-        rafRef.current = requestAnimationFrame(tick);
-      }, 100);
-    } catch {
-      setVerifyError('Camera permission denied or unavailable. Please upload the QR image instead.');
-    }
   };
 
   const lookupPincode = useCallback(async (pin: string) => {
@@ -349,6 +550,17 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
     onChange(createEmptyVerificationState(allowNameInput ? '' : value.fullName));
   };
 
+  const idPlaceholder =
+    value.idType === 'Aadhaar Card'
+      ? '12-digit Aadhaar Number'
+      : value.idType === 'Passport'
+        ? 'e.g. Z1234567'
+        : value.idType === 'Driving License'
+          ? 'e.g. MH1420180012345'
+          : value.idType === 'Voter ID (EPIC)'
+            ? 'e.g. ABC1234567'
+            : 'Select ID Type first';
+
   return (
     <div
       style={{
@@ -367,10 +579,10 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
         </div>
         {value.locked && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <span className="badge-tag tag-success" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <span className={`badge-tag ${value.verified ? 'tag-success' : 'tag-warning'}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               <Lock size={11} /> Locked
             </span>
-            <button type="button" className="btn btn-outline btn-sm" onClick={unlockForReset} title="Clear & verify a different ID">
+            <button type="button" className="btn btn-outline btn-sm" onClick={unlockForReset} title="Clear & enter a different ID">
               <RotateCcw size={12} /> Reset
             </button>
           </div>
@@ -385,14 +597,14 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
             className={`seg-btn ${mode === 'qr' ? 'active' : ''}`}
             onClick={() => { setMode('qr'); setVerifyError(''); }}
           >
-            Aadhaar Secure QR (Free Auto-Fill)
+            Real-Time Camera / Aadhaar QR
           </button>
           <button
             type="button"
             className={`seg-btn ${mode === 'manual' ? 'active' : ''}`}
             onClick={() => { stopCamera(); setMode('manual'); setVerifyError(''); }}
           >
-            Manual ID + DOB Check
+            Official Format + DOB Check
           </button>
         </div>
       )}
@@ -460,32 +672,106 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
         </div>
       )}
 
-      {/* QR Scan / Upload Box */}
+      {/* Real-Time Phone / Desktop Camera QR Scanner + Upload */}
       {!value.locked && mode === 'qr' && (
         <div style={{ display: 'grid', gap: 8 }}>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
             {!scanning ? (
-              <button type="button" className="btn btn-outline btn-sm" onClick={startCameraScan}>
-                <Camera size={14} /> Scan QR with Camera
+              <button type="button" className="btn btn-gold btn-sm" onClick={() => void openCameraStream()}>
+                <Camera size={14} /> Open Real-Time Camera
               </button>
             ) : (
-              <button type="button" className="btn btn-outline btn-sm" onClick={stopCamera}>
-                Stop Camera
-              </button>
+              <>
+                <button type="button" className="btn btn-outline btn-sm" onClick={stopCamera}>
+                  Stop Camera
+                </button>
+                <button type="button" className="btn btn-outline btn-sm" onClick={switchFacingCamera}>
+                  <RefreshCw size={13} /> {facingMode === 'environment' ? 'Switch to Front' : 'Switch to Back'}
+                </button>
+                {torchSupported && (
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${torchOn ? 'btn-gold' : 'btn-outline'}`}
+                    onClick={() => void toggleTorch()}
+                  >
+                    <Flashlight size={13} /> {torchOn ? 'Flash ON' : 'Flashlight'}
+                  </button>
+                )}
+              </>
             )}
+
             <label className="btn btn-outline btn-sm" style={{ cursor: 'pointer' }}>
-              <Upload size={14} /> Upload e-Aadhaar QR Image
-              <input type="file" accept="image/*" style={{ display: 'none' }} onChange={decodeImageFile} />
+              <Upload size={14} /> Upload QR Image
+              <input type="file" accept="image/*" capture="environment" style={{ display: 'none' }} onChange={decodeImageFile} />
             </label>
           </div>
 
+          {scanning && cameras.length > 1 && (
+            <select
+              className="form-select"
+              style={{ fontSize: '0.78rem' }}
+              value={selectedDeviceId}
+              onChange={e => {
+                setSelectedDeviceId(e.target.value);
+                void openCameraStream({ deviceId: e.target.value });
+              }}
+            >
+              <option value="">Auto ({facingMode === 'environment' ? 'Rear Camera' : 'Front Camera'})</option>
+              {cameras.map((cam, idx) => (
+                <option key={cam.deviceId || idx} value={cam.deviceId}>
+                  {cam.label || `Camera ${idx + 1}`}
+                </option>
+              ))}
+            </select>
+          )}
+
           {scanning && (
-            <video
-              ref={videoRef}
-              muted
-              playsInline
-              style={{ width: '100%', maxHeight: 220, borderRadius: 8, background: '#000', objectFit: 'cover' }}
-            />
+            <div style={{ position: 'relative', borderRadius: 10, overflow: 'hidden', background: '#000' }}>
+              <video
+                ref={videoRef}
+                autoPlay
+                muted
+                playsInline
+                style={{ width: '100%', maxHeight: 280, display: 'block', objectFit: 'cover' }}
+              />
+              <div
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  pointerEvents: 'none',
+                }}
+              >
+                <div
+                  style={{
+                    width: '62%',
+                    maxWidth: 210,
+                    aspectRatio: '1 / 1',
+                    border: '2px solid rgba(212, 175, 55, 0.9)',
+                    borderRadius: 12,
+                    boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.35)',
+                  }}
+                />
+              </div>
+              <div
+                style={{
+                  position: 'absolute',
+                  bottom: 8,
+                  left: 8,
+                  right: 8,
+                  textAlign: 'center',
+                  fontSize: '0.72rem',
+                  color: '#fff',
+                  background: 'rgba(0,0,0,0.6)',
+                  padding: '4px 8px',
+                  borderRadius: 6,
+                }}
+              >
+                {scanStatusText}
+              </div>
+            </div>
           )}
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -533,13 +819,16 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
           </label>
           <select
             className="form-select"
+            required
             disabled={value.locked}
             value={value.idType}
             onChange={e => onChange(prev => ({ ...prev, idType: e.target.value }))}
           >
+            <option value="">-- Select Govt ID Proof --</option>
             <option value="Aadhaar Card">Aadhaar Card (UIDAI)</option>
             <option value="Passport">Passport</option>
-            <option value="Driving License">Driving License</option>
+            <option value="Driving License">Driving License (RTO / Sarathi)</option>
+            <option value="Voter ID (EPIC)">Voter ID (EPIC)</option>
           </select>
         </div>
 
@@ -554,7 +843,7 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
             style={value.locked ? { opacity: 0.78, cursor: 'not-allowed' } : undefined}
             value={value.idNumber}
             onChange={e => onChange(prev => ({ ...prev, idNumber: e.target.value }))}
-            placeholder={value.idType === 'Aadhaar Card' ? '12-digit Aadhaar Number' : value.idType === 'Passport' ? 'e.g. Z1234567' : 'e.g. MH1420180012345'}
+            placeholder={idPlaceholder}
           />
         </div>
 
@@ -579,10 +868,10 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
           <button
             type="button"
             className="btn btn-gold btn-sm"
-            disabled={verifying || !value.idNumber.trim() || !value.dob}
+            disabled={verifying || !value.idType || !value.idNumber.trim() || !value.dob}
             onClick={() => void applyVerificationResult({ mode: 'manual' })}
           >
-            {verifying ? 'Verifying...' : 'Verify ID, Check 18+ Age & Lock'}
+            {verifying ? 'Checking...' : 'Validate Official Format, 18+ Age & Lock'}
           </button>
         </div>
       )}
@@ -606,7 +895,7 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
                   setPinError('');
                 }
               }}
-              placeholder="e.g. 110001"
+              placeholder="6-digit PIN"
             />
           </div>
           <button
