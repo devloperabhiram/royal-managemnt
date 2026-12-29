@@ -97,7 +97,7 @@ verificationRouter.post('/aadhaar/send-otp', async (req, res) => {
     res.status(503).json({
       ok: false,
       configured: false,
-      error: 'Paid KYC provider is not configured in .env yet. Configure KYC_PROVIDER & API keys to send live Aadhaar OTP.',
+      error: 'Aadhaar OTP verification service is currently unavailable or awaiting activation.',
     });
     return;
   }
@@ -532,16 +532,13 @@ verificationRouter.post('/identity', async (req, res) => {
     return;
   }
 
-  // Free Mode: Format + UIDAI Verhoeff Checksum (Aadhaar) + 18+ Age Check ONLY (never falsifies verified=true)
+  // Free Mode fallback when external KYC provider is not active (no internal .env hints leaked)
   res.json({
     verified: false,
     formatAndAgeValid: true,
     cryptographicallyVerified: false,
     verificationScope: 'FORMAT_AND_AGE_ONLY',
-    verificationLabel:
-      selectedType === 'Aadhaar Card'
-        ? 'Format, Verhoeff Checksum & 18+ Age Validated (Not UIDAI-signed — use Aadhaar OTP Paid API or Secure QR for official verification)'
-        : `${selectedType} Official Format & 18+ Age Validated (Live Govt API not configured)`,
+    verificationLabel: `${selectedType} format & 18+ age validated`,
     lockFields: true,
     age: ageCheck.age,
     autofill: {

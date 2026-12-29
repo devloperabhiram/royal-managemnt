@@ -6,7 +6,6 @@ import {
 } from 'lucide-react';
 import { api, formatINR } from '../api/client.ts';
 import { useToast } from '../context/ToastContext.tsx';
-import { Hotel3DTower } from '../components/Hotel3DTower.tsx';
 import type { Room, Reservation, Transaction, HousekeepingTask, AuditLog, ModuleKey } from '../types/pms.ts';
 import type { QuickModalType } from '../components/QuickModals.tsx';
 
@@ -306,9 +305,6 @@ export function DashboardPage({ data, loading, onRefresh, onOpenModal, onOpenFol
           </div>
         </div>
       </motion.section>
-
-      {/* Interactive 3D Heritage Property Tower */}
-      <Hotel3DTower rooms={rooms} onSelectFloor={(fl) => setActiveFloor(fl)} />
 
       {/* Quick Actions Bar */}
       <section className="quick-actions-bar">

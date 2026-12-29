@@ -251,17 +251,84 @@ export async function syncFirebaseUserStatus(params: {
 export async function removeFirebaseAccount(uid?: string | null, email?: string) {
   const fb = getFirebaseApp();
   if (!fb) return;
+  const cleanEmail = (email || '').trim().toLowerCase();
+  let authUid: string | null = uid || null;
+
   try {
     const auth = getAuth(fb);
-    const rec = uid ? await auth.getUser(uid) : email ? await auth.getUserByEmail(email) : null;
-    if (!rec) return;
-    await auth.deleteUser(rec.uid);
-    await getFirestoreDb(fb).collection('users').doc(rec.uid).delete();
-    if (process.env.FIREBASE_DATABASE_URL) {
-      await getDatabase(fb).ref(`users/${rec.uid}`).remove();
+    let rec = null;
+    if (uid) {
+      rec = await auth.getUser(uid).catch(() => null);
+    }
+    if (!rec && cleanEmail) {
+      rec = await auth.getUserByEmail(cleanEmail).catch(() => null);
+    }
+    if (rec) {
+      authUid = rec.uid;
+      await auth.deleteUser(rec.uid).catch(() => {});
     }
   } catch {
-    // ignore
+    // Non-fatal Auth lookup/delete failure
+  }
+
+  const uidsToDelete = new Set<string>();
+  if (uid) uidsToDelete.add(uid);
+  if (authUid) uidsToDelete.add(authUid);
+
+  if (canUseFirestore()) {
+    const firestore = getFirestoreDb(fb);
+    for (const targetUid of uidsToDelete) {
+      try {
+        await firestore.collection('users').doc(targetUid).delete();
+      } catch (fsErr) {
+        markFirestoreError(fsErr);
+      }
+    }
+    if (cleanEmail) {
+      try {
+        const permKey = Buffer.from(cleanEmail).toString('base64url');
+        await firestore.collection('saas_platform_permissions').doc(permKey).delete();
+      } catch (fsErr) {
+        markFirestoreError(fsErr);
+      }
+    }
+  }
+
+  if (process.env.FIREBASE_DATABASE_URL) {
+    const rtdb = getDatabase(fb);
+    for (const targetUid of uidsToDelete) {
+      await rtdb.ref(`users/${targetUid}`).remove().catch(() => {});
+    }
+    if (cleanEmail) {
+      try {
+        const byEmail = await rtdb.ref('users').orderByChild('email').equalTo(cleanEmail).get().catch(() => null);
+        if (byEmail?.exists()) {
+          const val = byEmail.val() as Record<string, unknown>;
+          for (const nodeKey of Object.keys(val)) {
+            await rtdb.ref(`users/${nodeKey}`).remove().catch(() => {});
+          }
+        }
+      } catch {
+        // Ignore query errors
+      }
+      const permKey = Buffer.from(cleanEmail).toString('base64url');
+      await rtdb.ref(`saas_platform_permissions/${permKey}`).remove().catch(() => {});
+    }
+  }
+}
+
+export async function removeHotelFromFirebase(hotelId: string) {
+  const fb = getFirebaseApp();
+  if (!fb || !hotelId) return;
+  if (canUseFirestore()) {
+    try {
+      await getFirestoreDb(fb).collection('hotels').doc(hotelId).delete();
+    } catch (fsErr) {
+      markFirestoreError(fsErr);
+    }
+  }
+  if (process.env.FIREBASE_DATABASE_URL) {
+    await getDatabase(fb).ref(`saas_hotels/${hotelId}`).remove().catch(() => {});
   }
 }
 

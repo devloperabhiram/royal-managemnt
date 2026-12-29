@@ -30,6 +30,8 @@ export function TeamPage() {
   const [emRole, setEmRole] = useState('');
   const [emPass, setEmPass] = useState('');
   const [emConfirmPass, setEmConfirmPass] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<TeamMember | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   const loadTeam = useCallback(async () => {
     try {
@@ -112,14 +114,18 @@ export function TeamPage() {
     }
   };
 
-  const handleDelete = async (m: TeamMember) => {
-    if (!confirm(`Delete staff account ${m.email}?`)) return;
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleteBusy(true);
     try {
-      await api(`/api/saas/team/${m.id}`, { method: 'DELETE' });
-      showToast(`Deleted ${m.email}`, 'success');
+      await api(`/api/saas/team/${deleteTarget.id}`, { method: 'DELETE' });
+      showToast(`Deleted ${deleteTarget.email}`, 'success');
+      setDeleteTarget(null);
       loadTeam();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Delete failed', 'danger');
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
@@ -197,7 +203,7 @@ export function TeamPage() {
                         <button className="btn btn-outline btn-sm" onClick={() => toggleStatus(m)}>
                           {m.status === 'active' ? 'Suspend' : 'Activate'}
                         </button>
-                        <button className="btn btn-outline btn-sm" style={{ color: 'var(--color-danger)' }} onClick={() => handleDelete(m)}>
+                        <button className="btn btn-outline btn-sm" style={{ color: 'var(--color-danger)' }} onClick={() => setDeleteTarget(m)}>
                           <Trash2 size={12} />
                         </button>
                       </div>
@@ -242,6 +248,33 @@ export function TeamPage() {
                 <button type="submit" className="btn btn-gold">Save Changes</button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {deleteTarget && (
+        <div className="modal-overlay" role="dialog" aria-modal="true">
+          <div className="modal-card">
+            <div className="modal-header">
+              <h3 className="modal-title">Confirm Delete Account</h3>
+              <button className="modal-close-btn" onClick={() => !deleteBusy && setDeleteTarget(null)}><X size={16} /></button>
+            </div>
+            <div className="modal-body">
+              <p style={{ margin: 0, fontSize: '0.88rem' }}>
+                Delete staff account <strong>{deleteTarget.full_name}</strong> ({deleteTarget.email})?
+              </p>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-outline" disabled={deleteBusy} onClick={() => setDeleteTarget(null)}>Cancel</button>
+              <button
+                type="button"
+                className="btn btn-gold"
+                style={{ background: 'var(--color-danger)', borderColor: 'var(--color-danger)', color: '#fff' }}
+                disabled={deleteBusy}
+                onClick={confirmDelete}
+              >
+                {deleteBusy ? 'Deleting...' : 'Confirm Delete'}
+              </button>
+            </div>
           </div>
         </div>
       )}

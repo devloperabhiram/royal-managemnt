@@ -212,6 +212,14 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
   const [euPass, setEuPass] = useState('');
   const [euConfirmPass, setEuConfirmPass] = useState('');
 
+  // In-app Delete Confirmation Modal (works across all browsers & webviews)
+  const [deleteTarget, setDeleteTarget] = useState<
+    | { kind: 'hotel'; id: string; label: string }
+    | { kind: 'user'; id: number; label: string }
+    | null
+  >(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+
   // Plan & Invoice forms
   const [spName, setSpName] = useState('');
   const [spTier, setSpTier] = useState('Premium');
@@ -636,10 +644,13 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
                                   openSubscriptionModal(h, 'reactivate');
                                   return;
                                 }
-                                await api(`/api/saas/superadmin/properties/${h.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'suspended' }) }).catch(() =>
-                                  api(`/api/saas/superadmin/hotels/${h.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'suspended' }) })
-                                );
-                                loadData();
+                                try {
+                                  await api(`/api/saas/superadmin/hotels/${h.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'suspended' }) });
+                                  showToast(`Suspended "${h.hotel_name}"`, 'info');
+                                  loadData();
+                                } catch (err) {
+                                  showToast(err instanceof Error ? err.message : 'Suspend failed', 'danger');
+                                }
                               }}>
                                 {h.status === 'active' ? 'Suspend' : 'Activate'}
                               </button>
@@ -647,22 +658,26 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
                           )}
                           {hasPlatformPerm('sa-approvals', 'approve') && (
                             <button className="btn btn-outline btn-sm" onClick={async () => {
-                              await api(`/api/superadmin/properties/${h.id}/lifecycle`, {
-                                method: 'PATCH',
-                                body: JSON.stringify({ approval_status: h.approval_status === 'Approved' ? 'Pending' : 'Approved' }),
-                              });
-                              loadData();
+                              try {
+                                await api(`/api/superadmin/properties/${h.id}/lifecycle`, {
+                                  method: 'PATCH',
+                                  body: JSON.stringify({ approval_status: h.approval_status === 'Approved' ? 'Pending' : 'Approved' }),
+                                });
+                                showToast(h.approval_status === 'Approved' ? 'Marked Pending' : 'Property Approved', 'success');
+                                loadData();
+                              } catch (err) {
+                                showToast(err instanceof Error ? err.message : 'Approval action failed', 'danger');
+                              }
                             }}>
                               <CheckCircle2 size={12} /> {h.approval_status === 'Approved' ? 'Unapprove' : 'Approve'}
                             </button>
                           )}
                           {hasPlatformPerm('sa-properties', 'delete') && (
-                            <button className="btn btn-outline btn-sm" style={{ color: 'var(--color-danger)' }} onClick={async () => {
-                              if (!confirm(`Delete hotel "${h.hotel_name}" and all its accounts?`)) return;
-                              await api(`/api/saas/superadmin/hotels/${h.id}`, { method: 'DELETE' });
-                              showToast(`Deleted "${h.hotel_name}"`, 'info');
-                              loadData();
-                            }}>
+                            <button
+                              className="btn btn-outline btn-sm"
+                              style={{ color: 'var(--color-danger)' }}
+                              onClick={() => setDeleteTarget({ kind: 'hotel', id: h.id, label: h.hotel_name })}
+                            >
                               <Trash2 size={12} />
                             </button>
                           )}
@@ -726,7 +741,7 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
                             <KeyRound size={12} /> Permissions
                           </button>
                         )}
-                        {hasPlatformPerm('sa-owners', 'edit') && (
+                        {(hasPlatformPerm('sa-owners', 'edit') || hasPlatformPerm('sa-admins', 'edit')) && (
                           <>
                             <button className="btn btn-outline btn-sm" onClick={() => { setEditUser(u); setEuName(u.full_name); setEuRole(u.role); setEuHotelId(u.hotel_id || ''); setEuPass(''); setEuConfirmPass(''); }}>
                               Edit
@@ -779,17 +794,14 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
                             )}
                           </>
                         )}
-                        {hasPlatformPerm('sa-owners', 'delete') && u.id !== user?.id && (
-                          <button className="btn btn-outline btn-sm" style={{ color: 'var(--color-danger)' }} onClick={async () => {
-                            if (!confirm(`Delete account ${u.email}?`)) return;
-                            try {
-                              await api(`/api/saas/superadmin/users/${u.id}`, { method: 'DELETE' });
-                              showToast(`Deleted account ${u.email}`, 'success');
-                              loadData();
-                            } catch (err) {
-                              showToast(err instanceof Error ? err.message : 'Delete failed', 'danger');
-                            }
-                          }}>
+                        {(hasPlatformPerm('sa-owners', 'delete') || hasPlatformPerm('sa-admins', 'delete')) &&
+                          u.id !== user?.id &&
+                          (u.role !== 'super_admin' || user?.role === 'super_admin') && (
+                          <button
+                            className="btn btn-outline btn-sm"
+                            style={{ color: 'var(--color-danger)' }}
+                            onClick={() => setDeleteTarget({ kind: 'user', id: u.id, label: `${u.full_name} (${u.email})` })}
+                          >
                             <Trash2 size={12} />
                           </button>
                         )}
@@ -809,10 +821,14 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
             <form
               onSubmit={async e => {
                 e.preventDefault();
-                await api('/api/superadmin/roles', { method: 'POST', body: JSON.stringify({ name: newRoleName, description: newRoleDesc }) });
-                showToast(`Role "${newRoleName}" saved`, 'success');
-                setNewRoleName(''); setNewRoleDesc('');
-                loadData();
+                try {
+                  await api('/api/superadmin/roles', { method: 'POST', body: JSON.stringify({ name: newRoleName, description: newRoleDesc }) });
+                  showToast(`Role "${newRoleName}" saved`, 'success');
+                  setNewRoleName(''); setNewRoleDesc('');
+                  loadData();
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : 'Failed to create role', 'danger');
+                }
               }}
               style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}
             >
@@ -824,7 +840,15 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
               {rolesList.map(r => (
                 <div key={r.id} className="hk-task-item">
                   <span><strong>{r.name}</strong> — {r.description || 'Custom Access Group'}</span>
-                  <button className="btn btn-outline btn-sm" onClick={async () => { await api(`/api/superadmin/roles/${r.id}`, { method: 'DELETE' }); loadData(); }}><Trash2 size={12} /></button>
+                  <button className="btn btn-outline btn-sm" onClick={async () => {
+                    try {
+                      await api(`/api/superadmin/roles/${r.id}`, { method: 'DELETE' });
+                      showToast('Role deleted', 'info');
+                      loadData();
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : 'Delete role failed', 'danger');
+                    }
+                  }}><Trash2 size={12} /></button>
                 </div>
               ))}
             </div>
@@ -843,13 +867,17 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
             <form
               onSubmit={async e => {
                 e.preventDefault();
-                await api('/api/superadmin/plans', {
-                  method: 'POST',
-                  body: JSON.stringify({ name: spName, tier: spTier, monthly_price: Number(spMonth), yearly_price: Number(spYear), max_properties: Number(spMaxProps), max_rooms: Number(spMaxRooms) }),
-                });
-                showToast(`Subscription plan "${spName}" created`, 'success');
-                setSpName('');
-                loadData();
+                try {
+                  await api('/api/superadmin/plans', {
+                    method: 'POST',
+                    body: JSON.stringify({ name: spName, tier: spTier, monthly_price: Number(spMonth), yearly_price: Number(spYear), max_properties: Number(spMaxProps), max_rooms: Number(spMaxRooms) }),
+                  });
+                  showToast(`Subscription plan "${spName}" created`, 'success');
+                  setSpName('');
+                  loadData();
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : 'Failed to create plan', 'danger');
+                }
               }}
               className="modal-grid-2"
               style={{ marginBottom: 14 }}
@@ -870,7 +898,15 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
               {plans.length === 0 ? <p style={{ color: 'var(--text-muted)', fontSize: '0.8rem' }}>No custom subscription plans saved yet.</p> : plans.map(p => (
                 <div key={p.id} className="hk-task-item">
                   <div><strong>{p.name} ({p.tier})</strong><div className="guest-cell-sub">{formatINR(p.monthly_price)}/mo • {formatINR(p.yearly_price)}/yr • {p.max_properties} Props / {p.max_rooms} Rooms</div></div>
-                  <button className="btn btn-outline btn-sm" onClick={async () => { await api(`/api/superadmin/plans/${p.id}`, { method: 'DELETE' }); loadData(); }}><Trash2 size={12} /></button>
+                  <button className="btn btn-outline btn-sm" onClick={async () => {
+                    try {
+                      await api(`/api/superadmin/plans/${p.id}`, { method: 'DELETE' });
+                      showToast('Plan deleted', 'info');
+                      loadData();
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : 'Delete plan failed', 'danger');
+                    }
+                  }}><Trash2 size={12} /></button>
                 </div>
               ))}
             </div>
@@ -883,13 +919,17 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
             <form
               onSubmit={async e => {
                 e.preventDefault();
-                await api('/api/superadmin/invoices', {
-                  method: 'POST',
-                  body: JSON.stringify({ owner_email: invEmail, hotel_name: invHotel, amount: Number(invAmt) }),
-                });
-                showToast('SaaS Invoice generated', 'success');
-                setInvEmail(''); setInvHotel('');
-                loadData();
+                try {
+                  await api('/api/superadmin/invoices', {
+                    method: 'POST',
+                    body: JSON.stringify({ owner_email: invEmail, hotel_name: invHotel, amount: Number(invAmt) }),
+                  });
+                  showToast('SaaS Invoice generated', 'success');
+                  setInvEmail(''); setInvHotel('');
+                  loadData();
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : 'Failed to generate invoice', 'danger');
+                }
               }}
               style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 14 }}
             >
@@ -910,7 +950,15 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
                       <td><span className={`badge-tag ${inv.status === 'Paid' ? 'tag-success' : 'tag-warning'}`}>{inv.status}</span></td>
                       <td className="text-right">
                         {inv.status !== 'Paid' && (
-                          <button className="btn btn-outline btn-sm" onClick={async () => { await api(`/api/superadmin/invoices/${inv.id}/pay`, { method: 'POST', body: JSON.stringify({ method: 'UPI' }) }); loadData(); }}>
+                          <button className="btn btn-outline btn-sm" onClick={async () => {
+                            try {
+                              await api(`/api/superadmin/invoices/${inv.id}/pay`, { method: 'POST', body: JSON.stringify({ method: 'UPI' }) });
+                              showToast('Invoice marked paid', 'success');
+                              loadData();
+                            } catch (err) {
+                              showToast(err instanceof Error ? err.message : 'Payment update failed', 'danger');
+                            }
+                          }}>
                             Mark Paid
                           </button>
                         )}
@@ -942,7 +990,15 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
                       <td><span className={`badge-tag ${p.status === 'Success' ? 'tag-success' : 'tag-warning'}`}>{p.status}</span></td>
                       <td className="text-right">
                         {p.status === 'Success' && (
-                          <button className="btn btn-outline btn-sm" onClick={async () => { await api(`/api/superadmin/payments/${p.id}/refund`, { method: 'POST' }); showToast('Refund processed', 'info'); loadData(); }}>
+                          <button className="btn btn-outline btn-sm" onClick={async () => {
+                            try {
+                              await api(`/api/superadmin/payments/${p.id}/refund`, { method: 'POST' });
+                              showToast('Refund processed', 'info');
+                              loadData();
+                            } catch (err) {
+                              showToast(err instanceof Error ? err.message : 'Refund failed', 'danger');
+                            }
+                          }}>
                             Refund
                           </button>
                         )}
@@ -973,10 +1029,14 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
                 <form
                   onSubmit={async e => {
                     e.preventDefault();
-                    await api('/api/superadmin/credit-notes', { method: 'POST', body: JSON.stringify({ invoice_id: cnInvId, owner_email: cnEmail, amount: Number(cnAmt || 0), reason: cnReason }) });
-                    showToast('Credit Note issued', 'success');
-                    setCnInvId(''); setCnEmail(''); setCnAmt(''); setCnReason('');
-                    loadData();
+                    try {
+                      await api('/api/superadmin/credit-notes', { method: 'POST', body: JSON.stringify({ invoice_id: cnInvId, owner_email: cnEmail, amount: Number(cnAmt || 0), reason: cnReason }) });
+                      showToast('Credit Note issued', 'success');
+                      setCnInvId(''); setCnEmail(''); setCnAmt(''); setCnReason('');
+                      loadData();
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : 'Failed to issue credit note', 'danger');
+                    }
                   }}
                   style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}
                 >
@@ -1361,6 +1421,55 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
                 )}
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {/* In-App Delete Confirmation Modal */}
+      {deleteTarget && (
+        <div className="modal-overlay" role="dialog" aria-modal="true">
+          <div className="modal-card">
+            <div className="modal-header">
+              <h3 className="modal-title">
+                Confirm Delete {deleteTarget.kind === 'hotel' ? 'Property' : 'Account'}
+              </h3>
+              <button className="modal-close-btn" onClick={() => !deleteBusy && setDeleteTarget(null)}><X size={16} /></button>
+            </div>
+            <div className="modal-body" style={{ display: 'grid', gap: 10 }}>
+              <p style={{ margin: 0, fontSize: '0.88rem' }}>
+                Are you sure you want to permanently delete <strong>{deleteTarget.label}</strong>?
+                {deleteTarget.kind === 'hotel'
+                  ? ' This will remove the property and all tenant accounts, rooms, and records.'
+                  : ' This will remove their login access, sessions, and Firebase credentials.'}
+              </p>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-outline" disabled={deleteBusy} onClick={() => setDeleteTarget(null)}>Cancel</button>
+              <button
+                type="button"
+                className="btn btn-gold"
+                style={{ background: 'var(--color-danger)', borderColor: 'var(--color-danger)', color: '#fff' }}
+                disabled={deleteBusy}
+                onClick={async () => {
+                  setDeleteBusy(true);
+                  try {
+                    if (deleteTarget.kind === 'hotel') {
+                      await api(`/api/saas/superadmin/hotels/${deleteTarget.id}`, { method: 'DELETE' });
+                    } else {
+                      await api(`/api/saas/superadmin/users/${deleteTarget.id}`, { method: 'DELETE' });
+                    }
+                    showToast(`Deleted ${deleteTarget.label}`, 'success');
+                    setDeleteTarget(null);
+                    loadData();
+                  } catch (err) {
+                    showToast(err instanceof Error ? err.message : 'Delete failed', 'danger');
+                  } finally {
+                    setDeleteBusy(false);
+                  }
+                }}
+              >
+                {deleteBusy ? 'Deleting...' : 'Confirm Delete'}
+              </button>
+            </div>
           </div>
         </div>
       )}
