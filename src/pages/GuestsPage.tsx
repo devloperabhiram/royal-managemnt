@@ -126,8 +126,27 @@ export function GuestsPage({ onOpenModal, onOpenFolio }: Props) {
               <div className="modal-grid-2" style={{ fontSize: '0.84rem' }}>
                 <div><strong>Phone:</strong> {selectedGuest.guest.phone}</div>
                 <div><strong>Email:</strong> {selectedGuest.guest.email || '—'}</div>
-                <div><strong>City:</strong> {selectedGuest.guest.city || '—'}</div>
-                <div><strong>Govt ID:</strong> {selectedGuest.guest.id_type} ({selectedGuest.guest.id_number || 'Pending'})</div>
+                <div><strong>DOB:</strong> {selectedGuest.guest.dob || '—'}</div>
+                <div><strong>City / District:</strong> {selectedGuest.guest.district || selectedGuest.guest.city || '—'}</div>
+                <div>
+                  <strong>Govt ID:</strong> {selectedGuest.guest.id_type} ({selectedGuest.guest.id_number || 'Pending'})
+                  {selectedGuest.guest.id_locked ? (
+                    <span className="badge-tag tag-success" style={{ marginLeft: 6 }}>Locked</span>
+                  ) : null}
+                </div>
+                <div>
+                  <strong>Verification:</strong>{' '}
+                  {selectedGuest.guest.id_verified ? (
+                    <span className="badge-tag tag-success">{selectedGuest.guest.id_verification_method || 'Verified'}</span>
+                  ) : (
+                    <span className="badge-tag">Unverified</span>
+                  )}
+                </div>
+                <div className="col-span-2">
+                  <strong>Address:</strong>{' '}
+                  {selectedGuest.guest.address || '—'}
+                  {selectedGuest.guest.pincode ? ` (PIN: ${selectedGuest.guest.pincode})` : ''}
+                </div>
                 <div className="col-span-2"><strong>Preferences:</strong> {selectedGuest.guest.preferences || 'None recorded'}</div>
               </div>
 

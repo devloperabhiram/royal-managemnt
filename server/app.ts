@@ -21,6 +21,7 @@ import { financeRouter } from './routes/finance.ts';
 import { adminRouter } from './routes/admin.ts';
 import { enginesRouter } from './routes/engines.ts';
 import { n8nRouter } from './routes/n8n.ts';
+import { verificationRouter } from './routes/verification.ts';
 
 dotenv.config();
 
@@ -58,7 +59,7 @@ export function createApiApp() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
     if (req.path.startsWith('/api')) {
       res.setHeader('X-Robots-Tag', 'noindex, nofollow');
@@ -111,6 +112,7 @@ export function createApiApp() {
   app.use('/api/admin', adminRouter);
   app.use('/api/engines', enginesRouter);
   app.use('/api/n8n', n8nRouter);
+  app.use('/api/verify', verificationRouter);
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found' });

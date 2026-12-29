@@ -20,17 +20,19 @@ const DB_PATH = process.env.DB_PATH_OVERRIDE
 export let db = new DatabaseSync(DB_PATH);
 
 function runColumnMigrations() {
-  const existingCols = (tbl: 'hotels' | 'guests' | 'users') => {
+  const existingCols = (tbl: 'hotels' | 'guests' | 'users' | 'reservations') => {
     const q =
       tbl === 'hotels'
         ? 'PRAGMA table_info(hotels)'
         : tbl === 'guests'
           ? 'PRAGMA table_info(guests)'
-          : 'PRAGMA table_info(users)';
+          : tbl === 'reservations'
+            ? 'PRAGMA table_info(reservations)'
+            : 'PRAGMA table_info(users)';
     return new Set((db.prepare(q).all() as Array<{ name: string }>).map(c => c.name));
   };
 
-  const migrations: Array<{ table: 'hotels' | 'guests' | 'users'; column: string; sql: string }> = [
+  const migrations: Array<{ table: 'hotels' | 'guests' | 'users' | 'reservations'; column: string; sql: string }> = [
     { table: 'hotels', column: 'property_type', sql: "ALTER TABLE hotels ADD COLUMN property_type TEXT NOT NULL DEFAULT 'Hotel'" },
     { table: 'hotels', column: 'description', sql: "ALTER TABLE hotels ADD COLUMN description TEXT NOT NULL DEFAULT ''" },
     { table: 'hotels', column: 'map_url', sql: "ALTER TABLE hotels ADD COLUMN map_url TEXT NOT NULL DEFAULT ''" },
@@ -51,6 +53,22 @@ function runColumnMigrations() {
     { table: 'guests', column: 'is_blacklisted', sql: 'ALTER TABLE guests ADD COLUMN is_blacklisted INTEGER NOT NULL DEFAULT 0' },
     { table: 'guests', column: 'blacklist_reason', sql: "ALTER TABLE guests ADD COLUMN blacklist_reason TEXT NOT NULL DEFAULT ''" },
     { table: 'guests', column: 'notes', sql: "ALTER TABLE guests ADD COLUMN notes TEXT NOT NULL DEFAULT ''" },
+    { table: 'guests', column: 'dob', sql: "ALTER TABLE guests ADD COLUMN dob TEXT DEFAULT ''" },
+    { table: 'guests', column: 'gender', sql: "ALTER TABLE guests ADD COLUMN gender TEXT DEFAULT ''" },
+    { table: 'guests', column: 'address', sql: "ALTER TABLE guests ADD COLUMN address TEXT DEFAULT ''" },
+    { table: 'guests', column: 'pincode', sql: "ALTER TABLE guests ADD COLUMN pincode TEXT DEFAULT ''" },
+    { table: 'guests', column: 'post_office', sql: "ALTER TABLE guests ADD COLUMN post_office TEXT DEFAULT ''" },
+    { table: 'guests', column: 'district', sql: "ALTER TABLE guests ADD COLUMN district TEXT DEFAULT ''" },
+    { table: 'guests', column: 'state', sql: "ALTER TABLE guests ADD COLUMN state TEXT DEFAULT ''" },
+    { table: 'guests', column: 'id_verified', sql: 'ALTER TABLE guests ADD COLUMN id_verified INTEGER NOT NULL DEFAULT 0' },
+    { table: 'guests', column: 'id_verification_method', sql: "ALTER TABLE guests ADD COLUMN id_verification_method TEXT NOT NULL DEFAULT ''" },
+    { table: 'guests', column: 'id_verified_at', sql: "ALTER TABLE guests ADD COLUMN id_verified_at TEXT DEFAULT ''" },
+    { table: 'guests', column: 'id_locked', sql: 'ALTER TABLE guests ADD COLUMN id_locked INTEGER NOT NULL DEFAULT 0' },
+    { table: 'reservations', column: 'guest_dob', sql: "ALTER TABLE reservations ADD COLUMN guest_dob TEXT DEFAULT ''" },
+    { table: 'reservations', column: 'guest_address', sql: "ALTER TABLE reservations ADD COLUMN guest_address TEXT DEFAULT ''" },
+    { table: 'reservations', column: 'guest_pincode', sql: "ALTER TABLE reservations ADD COLUMN guest_pincode TEXT DEFAULT ''" },
+    { table: 'reservations', column: 'id_verified', sql: 'ALTER TABLE reservations ADD COLUMN id_verified INTEGER NOT NULL DEFAULT 0' },
+    { table: 'reservations', column: 'id_verification_method', sql: "ALTER TABLE reservations ADD COLUMN id_verification_method TEXT NOT NULL DEFAULT ''" },
     { table: 'users', column: 'phone', sql: "ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''" },
     { table: 'users', column: 'two_factor_enabled', sql: 'ALTER TABLE users ADD COLUMN two_factor_enabled INTEGER NOT NULL DEFAULT 0' },
     { table: 'users', column: 'preferred_language', sql: "ALTER TABLE users ADD COLUMN preferred_language TEXT NOT NULL DEFAULT 'English'" },
@@ -62,6 +80,7 @@ function runColumnMigrations() {
     hotels: existingCols('hotels'),
     guests: existingCols('guests'),
     users: existingCols('users'),
+    reservations: existingCols('reservations'),
   };
 
   for (const m of migrations) {

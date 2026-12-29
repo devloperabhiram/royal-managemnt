@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import { api, formatINR } from '../api/client.ts';
 import { useToast } from '../context/ToastContext.tsx';
 import type { Room } from '../types/pms.ts';
+import { GuestVerificationPanel, createEmptyVerificationState, type GuestVerificationState } from './GuestVerificationPanel.tsx';
 
 export type QuickModalType =
   | null
@@ -45,10 +46,8 @@ export function QuickModals({ activeModal, rooms, businessDate, onClose, onSucce
   // Walk-in state
   const availRooms = rooms.filter(r => r.status === 'available');
   const occupiedRooms = rooms.filter(r => r.status === 'occupied');
-  const [wkName, setWkName] = useState('');
+  const [wkVerify, setWkVerify] = useState<GuestVerificationState>(() => createEmptyVerificationState());
   const [wkPhone, setWkPhone] = useState('');
-  const [wkIdType, setWkIdType] = useState('Aadhaar Card');
-  const [wkIdNum, setWkIdNum] = useState('');
   const [wkRoom, setWkRoom] = useState('');
   const [wkNights, setWkNights] = useState('1');
   const [wkMode, setWkMode] = useState('UPI');
@@ -134,15 +133,28 @@ export function QuickModals({ activeModal, rooms, businessDate, onClose, onSucce
 
   const submitWalkin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (wkVerify.ageRevoked) {
+      showToast(wkVerify.ageRevokeReason || 'Age not enough to check-in. Check-in revoked.', 'danger');
+      return;
+    }
     setBusy(true);
     try {
       await api('/api/reservations/walkin', {
         method: 'POST',
         body: JSON.stringify({
-          guest_name: wkName,
+          guest_name: wkVerify.fullName,
           guest_phone: wkPhone,
-          id_type: wkIdType,
-          id_number: wkIdNum,
+          id_type: wkVerify.idType,
+          id_number: wkVerify.idNumber,
+          dob: wkVerify.dob,
+          gender: wkVerify.gender,
+          address: wkVerify.address,
+          pincode: wkVerify.pincode,
+          post_office: wkVerify.postOffice,
+          district: wkVerify.district,
+          state: wkVerify.state,
+          id_verified: wkVerify.verified,
+          id_verification_method: wkVerify.verificationLabel,
           room_number: wkRoom,
           nights: Number(wkNights || 1),
           payment_method: wkMode,
@@ -150,7 +162,8 @@ export function QuickModals({ activeModal, rooms, businessDate, onClose, onSucce
         }),
       });
       showToast(`Walk-in checked into Room ${wkRoom}`, 'success');
-      setWkName(''); setWkPhone(''); setWkIdNum('');
+      setWkVerify(createEmptyVerificationState());
+      setWkPhone('');
       onSuccess();
       onClose();
     } catch (err) {
@@ -323,72 +336,60 @@ export function QuickModals({ activeModal, rooms, businessDate, onClose, onSucce
       )}
 
       {activeModal === 'walkin-checkin' && (
-        <div className="modal-card modal-lg">
+        <div className="modal-card modal-lg" style={{ maxHeight: '92vh', overflowY: 'auto' }}>
           <div className="modal-header">
             <h3 className="modal-title">Walk-In Guest Immediate Check-In</h3>
             <button className="modal-close-btn" onClick={onClose}><X size={16} /></button>
           </div>
           <form onSubmit={submitWalkin}>
-            <div className="modal-body modal-grid-2">
-              <div className="form-group">
-                <label className="form-label">Guest Full Name *</label>
-                <input className="form-input" required value={wkName} onChange={e => setWkName(e.target.value)} placeholder="Name as on Govt ID" />
-              </div>
-              <div className="form-group">
-                <label className="form-label">Contact Mobile *</label>
-                <input className="form-input" required value={wkPhone} onChange={e => setWkPhone(e.target.value)} placeholder="+91 98000 00000" />
-              </div>
-              <div className="form-group">
-                <label className="form-label">Govt ID Proof *</label>
-                <select className="form-select" value={wkIdType} onChange={e => setWkIdType(e.target.value)}>
-                  <option value="Aadhaar Card">Aadhaar Card (UIDAI)</option>
-                  <option value="Passport">Passport</option>
-                  <option value="Driving License">Driving License</option>
-                </select>
-              </div>
-              <div className="form-group">
-                <label className="form-label">ID Number *</label>
-                <input className="form-input" required value={wkIdNum} onChange={e => setWkIdNum(e.target.value)} placeholder="XXXX-XXXX-1234" />
-              </div>
-              <div className="form-group">
-                <label className="form-label">Assign Clean Room *</label>
-                <select
-                  className="form-select"
-                  required
-                  value={wkRoom}
-                  onChange={e => {
-                    const num = e.target.value;
-                    setWkRoom(num);
-                    const rm = availRooms.find(r => r.number === num);
-                    if (rm) setWkPaid(String(rm.tariff * Number(wkNights || 1)));
-                  }}
-                >
-                  {availRooms.length === 0 ? <option value="">No clean rooms available</option> : availRooms.map(r => (
-                    <option key={r.number} value={r.number}>Room {r.number} - {r.type} ({formatINR(r.tariff)}/nt)</option>
-                  ))}
-                </select>
-              </div>
-              <div className="form-group">
-                <label className="form-label">Nights</label>
-                <input type="number" className="form-input" min={1} max={30} value={wkNights} onChange={e => setWkNights(e.target.value)} />
-              </div>
-              <div className="form-group">
-                <label className="form-label">Payment Mode</label>
-                <select className="form-select" value={wkMode} onChange={e => setWkMode(e.target.value)}>
-                  <option value="UPI">UPI / QR</option>
-                  <option value="Credit Card">Credit / Debit Card</option>
-                  <option value="Cash">Cash</option>
-                </select>
-              </div>
-              <div className="form-group">
-                <label className="form-label">Amount Collected (₹) *</label>
-                <input type="number" className="form-input" required min={0} value={wkPaid} onChange={e => setWkPaid(e.target.value)} />
+            <div className="modal-body" style={{ display: 'grid', gap: 14 }}>
+              <GuestVerificationPanel value={wkVerify} onChange={setWkVerify} allowNameInput={true} />
+
+              <div className="modal-grid-2">
+                <div className="form-group">
+                  <label className="form-label">Contact Mobile *</label>
+                  <input className="form-input" required value={wkPhone} onChange={e => setWkPhone(e.target.value)} placeholder="+91 98000 00000" />
+                </div>
+                <div className="form-group">
+                  <label className="form-label">Assign Clean Room *</label>
+                  <select
+                    className="form-select"
+                    required
+                    value={wkRoom}
+                    onChange={e => {
+                      const num = e.target.value;
+                      setWkRoom(num);
+                      const rm = availRooms.find(r => r.number === num);
+                      if (rm) setWkPaid(String(rm.tariff * Number(wkNights || 1)));
+                    }}
+                  >
+                    {availRooms.length === 0 ? <option value="">No clean rooms available</option> : availRooms.map(r => (
+                      <option key={r.number} value={r.number}>Room {r.number} - {r.type} ({formatINR(r.tariff)}/nt)</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="form-group">
+                  <label className="form-label">Nights</label>
+                  <input type="number" className="form-input" min={1} max={30} value={wkNights} onChange={e => setWkNights(e.target.value)} />
+                </div>
+                <div className="form-group">
+                  <label className="form-label">Payment Mode</label>
+                  <select className="form-select" value={wkMode} onChange={e => setWkMode(e.target.value)}>
+                    <option value="UPI">UPI / QR</option>
+                    <option value="Credit Card">Credit / Debit Card</option>
+                    <option value="Cash">Cash</option>
+                  </select>
+                </div>
+                <div className="form-group col-span-2">
+                  <label className="form-label">Amount Collected (₹) *</label>
+                  <input type="number" className="form-input" required min={0} value={wkPaid} onChange={e => setWkPaid(e.target.value)} />
+                </div>
               </div>
             </div>
             <div className="modal-footer">
               <button type="button" className="btn btn-outline" onClick={onClose}>Cancel</button>
-              <button type="submit" className="btn btn-gold" disabled={busy || availRooms.length === 0}>
-                {busy ? 'Checking In...' : 'Complete Check-In & Handover Key'}
+              <button type="submit" className="btn btn-gold" disabled={busy || availRooms.length === 0 || wkVerify.ageRevoked}>
+                {wkVerify.ageRevoked ? 'Revoked (Under 18)' : busy ? 'Checking In...' : 'Complete Check-In & Handover Key'}
               </button>
             </div>
           </form>

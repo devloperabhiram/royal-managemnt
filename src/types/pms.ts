@@ -127,6 +127,17 @@ export interface Guest {
   city: string;
   id_type: string;
   id_number: string;
+  dob?: string;
+  gender?: string;
+  address?: string;
+  pincode?: string;
+  post_office?: string;
+  district?: string;
+  state?: string;
+  id_verified?: number;
+  id_verification_method?: string;
+  id_verified_at?: string;
+  id_locked?: number;
   loyalty_tier: 'Regular' | 'Silver' | 'Gold' | 'VIP';
   preferences: string;
   company_name: string;

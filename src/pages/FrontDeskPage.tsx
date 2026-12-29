@@ -4,6 +4,7 @@ import { api, formatINR } from '../api/client.ts';
 import { useToast } from '../context/ToastContext.tsx';
 import type { Reservation, Room } from '../types/pms.ts';
 import type { QuickModalType } from '../components/QuickModals.tsx';
+import { GuestVerificationPanel, createEmptyVerificationState, type GuestVerificationState } from '../components/GuestVerificationPanel.tsx';
 
 interface Props {
   onOpenModal: (m: QuickModalType) => void;
@@ -23,10 +24,9 @@ export function FrontDeskPage({ onOpenModal, onOpenFolio }: Props) {
   const [moveRoom, setMoveRoom] = useState('');
   const [moveReason, setMoveReason] = useState('Guest Upgrade / View Request');
 
-  // Check-in ID capture modal
+  // Check-in ID capture & verification modal
   const [checkinRes, setCheckinRes] = useState<Reservation | null>(null);
-  const [idType, setIdType] = useState('Aadhaar Card');
-  const [idNumber, setIdNumber] = useState('');
+  const [checkinVerify, setCheckinVerify] = useState<GuestVerificationState>(() => createEmptyVerificationState());
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -49,14 +49,31 @@ export function FrontDeskPage({ onOpenModal, onOpenFolio }: Props) {
   const handleCheckInSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!checkinRes) return;
+    if (checkinVerify.ageRevoked) {
+      showToast(checkinVerify.ageRevokeReason || 'Age not enough to check-in. Check-in revoked.', 'danger');
+      return;
+    }
     try {
       await api(`/api/reservations/${checkinRes.id}/checkin`, {
         method: 'POST',
-        body: JSON.stringify({ id_type: idType, id_number: idNumber }),
+        body: JSON.stringify({
+          id_type: checkinVerify.idType,
+          id_number: checkinVerify.idNumber,
+          dob: checkinVerify.dob,
+          gender: checkinVerify.gender,
+          address: checkinVerify.address,
+          pincode: checkinVerify.pincode,
+          post_office: checkinVerify.postOffice,
+          district: checkinVerify.district,
+          state: checkinVerify.state,
+          id_verified: checkinVerify.verified,
+          id_verification_method: checkinVerify.verificationLabel,
+          verified_name: checkinVerify.fullName,
+        }),
       });
-      showToast(`${checkinRes.guest_name} checked into Room ${checkinRes.room_number}!`, 'success');
+      showToast(`${checkinVerify.fullName || checkinRes.guest_name} checked into Room ${checkinRes.room_number}!`, 'success');
       setCheckinRes(null);
-      setIdNumber('');
+      setCheckinVerify(createEmptyVerificationState());
       loadData();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Check-in failed', 'danger');
@@ -166,7 +183,15 @@ export function FrontDeskPage({ onOpenModal, onOpenFolio }: Props) {
                     <td className="text-right">
                       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
                         {r.status === 'Confirmed' && (
-                          <button className="btn btn-gold btn-sm" onClick={() => setCheckinRes(r)}>Check In</button>
+                          <button
+                            className="btn btn-gold btn-sm"
+                            onClick={() => {
+                              setCheckinRes(r);
+                              setCheckinVerify(createEmptyVerificationState(r.guest_name));
+                            }}
+                          >
+                            Check In
+                          </button>
                         )}
                         {(r.status === 'Checked In' || r.status === 'Confirmed') && (
                           <button
@@ -197,32 +222,23 @@ export function FrontDeskPage({ onOpenModal, onOpenFolio }: Props) {
       {/* Check-In ID Modal */}
       {checkinRes && (
         <div className="modal-overlay" role="dialog" aria-modal="true">
-          <div className="modal-card">
+          <div className="modal-card modal-lg" style={{ maxHeight: '92vh', overflowY: 'auto' }}>
             <div className="modal-header">
               <h3 className="modal-title">Check-In Guest • Room {checkinRes.room_number}</h3>
               <button className="modal-close-btn" onClick={() => setCheckinRes(null)}>✕</button>
             </div>
             <form onSubmit={handleCheckInSubmit}>
-              <div className="modal-body">
-                <p style={{ marginBottom: 12, fontSize: '0.85rem' }}>
+              <div className="modal-body" style={{ display: 'grid', gap: 12 }}>
+                <p style={{ marginBottom: 4, fontSize: '0.85rem' }}>
                   Checking in <strong>{checkinRes.guest_name}</strong> ({checkinRes.id}) for {checkinRes.nights} night(s).
                 </p>
-                <div className="form-group">
-                  <label className="form-label">Govt Photo ID Type *</label>
-                  <select className="form-select" value={idType} onChange={e => setIdType(e.target.value)}>
-                    <option value="Aadhaar Card">Aadhaar Card</option>
-                    <option value="Passport">Passport</option>
-                    <option value="Driving License">Driving License</option>
-                  </select>
-                </div>
-                <div className="form-group">
-                  <label className="form-label">ID Number *</label>
-                  <input className="form-input" required value={idNumber} onChange={e => setIdNumber(e.target.value)} placeholder="Enter ID reference" />
-                </div>
+                <GuestVerificationPanel value={checkinVerify} onChange={setCheckinVerify} allowNameInput={true} />
               </div>
               <div className="modal-footer">
                 <button type="button" className="btn btn-outline" onClick={() => setCheckinRes(null)}>Cancel</button>
-                <button type="submit" className="btn btn-gold">Verify ID &amp; Issue Keycard</button>
+                <button type="submit" className="btn btn-gold" disabled={checkinVerify.ageRevoked}>
+                  {checkinVerify.ageRevoked ? 'Revoked (Under 18)' : 'Verify ID & Issue Keycard'}
+                </button>
               </div>
             </form>
           </div>

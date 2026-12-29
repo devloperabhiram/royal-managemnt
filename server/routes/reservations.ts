@@ -3,6 +3,7 @@ import { db, getHotelBusinessDate, logAudit, createNotification } from '../db/cl
 import { requireAuth, resolveHotelId } from '../middleware/auth.ts';
 import { recordShiftPayment } from '../services/shiftHelper.ts';
 import { escapeHtml, sendEmailViaResend, triggerN8nAutomation } from '../services/integrations.ts';
+import { parseDobAndCalculateAge, validateGovtIdFormat } from '../services/verificationEngine.ts';
 
 export const reservationsRouter = Router();
 reservationsRouter.use(requireAuth);
@@ -174,10 +175,44 @@ reservationsRouter.post('/walkin', (req, res) => {
   const hotelId = resolveHotelId(req);
   if (!hotelId) { res.status(400).json({ error: 'Hotel context required' }); return; }
 
-  const { guest_name, guest_phone, id_type, id_number, room_number, nights, payment_method, amount_paid } = req.body as Record<string, string | number>;
+  const {
+    guest_name, guest_phone, id_type, id_number, room_number, nights, payment_method, amount_paid,
+    dob, gender, address, pincode, post_office, district, state, city, id_verified, id_verification_method,
+  } = req.body as Record<string, string | number | boolean>;
   if (!guest_name || !guest_phone || !room_number) {
     res.status(400).json({ error: 'Guest name, phone, and room number are required' });
     return;
+  }
+
+  let normalizedDob = '';
+  if (dob !== undefined && String(dob).trim()) {
+    const ageCheck = parseDobAndCalculateAge(String(dob));
+    if (!ageCheck.valid || ageCheck.age === undefined) {
+      res.status(400).json({ error: ageCheck.error || 'Invalid Date of Birth' });
+      return;
+    }
+    if (ageCheck.age < 18) {
+      res.status(403).json({
+        ageRevoked: true,
+        age: ageCheck.age,
+        error: `Age not enough to check-in (Guest is ${ageCheck.age} years old — minimum 18 required). Check-in revoked.`,
+      });
+      return;
+    }
+    normalizedDob = ageCheck.isoDob!;
+  }
+
+  const chosenIdType = String(id_type || 'Aadhaar Card').trim();
+  const rawIdNum = String(id_number || '').trim();
+  const isMaskedQrRef = chosenIdType === 'Aadhaar Card' && /^XXXX-XXXX-\d{4}$/i.test(rawIdNum);
+  let normalizedIdNum = rawIdNum;
+  if (rawIdNum && !isMaskedQrRef) {
+    const idCheck = validateGovtIdFormat(chosenIdType, rawIdNum);
+    if (!idCheck.valid) {
+      res.status(400).json({ error: idCheck.error });
+      return;
+    }
+    normalizedIdNum = idCheck.normalized;
   }
 
   const room = db.prepare('SELECT * FROM rooms WHERE hotel_id = ? AND number = ?').get(hotelId, String(room_number)) as
@@ -200,15 +235,70 @@ reservationsRouter.post('/walkin', (req, res) => {
     return;
   }
   const paid = rawPaid;
+  const verifiedFlag = id_verified ? 1 : 0;
+  const verMethod = String(id_verification_method || '').trim();
+  const verifiedAt = verifiedFlag ? new Date().toISOString() : '';
 
-  let guest = db.prepare('SELECT id FROM guests WHERE hotel_id = ? AND phone = ?').get(hotelId, String(guest_phone).trim()) as { id: number } | undefined;
+  let guest = db.prepare('SELECT id, id_locked FROM guests WHERE hotel_id = ? AND phone = ?').get(hotelId, String(guest_phone).trim()) as
+    | { id: number; id_locked?: number }
+    | undefined;
   if (!guest) {
     const gIns = db
-      .prepare('INSERT INTO guests (hotel_id, full_name, phone, id_type, id_number, loyalty_tier, total_stays, total_spend) VALUES (?, ?, ?, ?, ?, ?, 1, ?)')
-      .run(hotelId, String(guest_name).trim(), String(guest_phone).trim(), String(id_type || 'Aadhaar Card'), String(id_number || ''), 'Regular', paid);
+      .prepare(
+        `INSERT INTO guests (hotel_id, full_name, phone, city, id_type, id_number, dob, gender, address, pincode, post_office, district, state, id_verified, id_verification_method, id_verified_at, id_locked, loyalty_tier, total_stays, total_spend)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+      )
+      .run(
+        hotelId, String(guest_name).trim(), String(guest_phone).trim(), String(city || district || '').trim(),
+        chosenIdType, normalizedIdNum, normalizedDob, String(gender || '').trim(), String(address || '').trim(),
+        String(pincode || '').trim(), String(post_office || '').trim(), String(district || '').trim(), String(state || '').trim(),
+        verifiedFlag, verMethod, verifiedAt, verifiedFlag, 'Regular', paid
+      );
     guest = { id: Number(gIns.lastInsertRowid) };
   } else {
-    db.prepare('UPDATE guests SET total_stays = total_stays + 1, total_spend = total_spend + ? WHERE id = ?').run(paid, guest.id);
+    if (guest.id_locked) {
+      db.prepare(
+        `UPDATE guests SET total_stays = total_stays + 1, total_spend = total_spend + ?,
+         address = CASE WHEN ? != '' THEN ? ELSE address END,
+         pincode = CASE WHEN ? != '' THEN ? ELSE pincode END,
+         post_office = CASE WHEN ? != '' THEN ? ELSE post_office END,
+         district = CASE WHEN ? != '' THEN ? ELSE district END,
+         state = CASE WHEN ? != '' THEN ? ELSE state END
+         WHERE id = ?`
+      ).run(
+        paid,
+        String(address || '').trim(), String(address || '').trim(),
+        String(pincode || '').trim(), String(pincode || '').trim(),
+        String(post_office || '').trim(), String(post_office || '').trim(),
+        String(district || '').trim(), String(district || '').trim(),
+        String(state || '').trim(), String(state || '').trim(),
+        guest.id
+      );
+    } else {
+      db.prepare(
+        `UPDATE guests SET total_stays = total_stays + 1, total_spend = total_spend + ?,
+         id_type = COALESCE(NULLIF(?, ''), id_type),
+         id_number = COALESCE(NULLIF(?, ''), id_number),
+         dob = COALESCE(NULLIF(?, ''), dob),
+         gender = COALESCE(NULLIF(?, ''), gender),
+         address = COALESCE(NULLIF(?, ''), address),
+         pincode = COALESCE(NULLIF(?, ''), pincode),
+         post_office = COALESCE(NULLIF(?, ''), post_office),
+         district = COALESCE(NULLIF(?, ''), district),
+         state = COALESCE(NULLIF(?, ''), state),
+         city = COALESCE(NULLIF(?, ''), city),
+         id_verified = CASE WHEN ? = 1 THEN 1 ELSE id_verified END,
+         id_verification_method = COALESCE(NULLIF(?, ''), id_verification_method),
+         id_verified_at = COALESCE(NULLIF(?, ''), id_verified_at),
+         id_locked = CASE WHEN ? = 1 THEN 1 ELSE id_locked END
+         WHERE id = ?`
+      ).run(
+        paid, chosenIdType, normalizedIdNum, normalizedDob, String(gender || '').trim(),
+        String(address || '').trim(), String(pincode || '').trim(), String(post_office || '').trim(),
+        String(district || '').trim(), String(state || '').trim(), String(city || district || '').trim(),
+        verifiedFlag, verMethod, verifiedAt, verifiedFlag, guest.id
+      );
+    }
   }
 
   const resId = `WLK-${Date.now().toString(36).toUpperCase()}`;
@@ -217,9 +307,13 @@ reservationsRouter.post('/walkin', (req, res) => {
   const payStatus = paid >= totalRoom ? 'Paid' : paid > 0 ? 'Partial' : 'Unpaid';
 
   db.prepare(
-    `INSERT INTO reservations (id, hotel_id, guest_id, guest_name, guest_phone, room_number, room_type, checkin_date, checkout_date, nights, nightly_rate, source, status, advance_paid, payment_status, arrival_time)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Walk-in', 'Checked In', ?, ?, 'Now')`
-  ).run(resId, hotelId, guest.id, String(guest_name).trim(), String(guest_phone).trim(), room.number, room.type, today, checkoutDate, numNights, room.tariff, paid, payStatus);
+    `INSERT INTO reservations (id, hotel_id, guest_id, guest_name, guest_phone, room_number, room_type, checkin_date, checkout_date, nights, nightly_rate, source, status, advance_paid, payment_status, arrival_time, guest_dob, guest_address, guest_pincode, id_verified, id_verification_method)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Walk-in', 'Checked In', ?, ?, 'Now', ?, ?, ?, ?, ?)`
+  ).run(
+    resId, hotelId, guest.id, String(guest_name).trim(), String(guest_phone).trim(), room.number, room.type,
+    today, checkoutDate, numNights, room.tariff, paid, payStatus,
+    normalizedDob, String(address || '').trim(), String(pincode || '').trim(), verifiedFlag, verMethod
+  );
 
   db.prepare("UPDATE rooms SET status = 'occupied', hk_status = 'Clean', notes = NULL WHERE hotel_id = ? AND number = ?").run(hotelId, room.number);
 
@@ -260,14 +354,110 @@ reservationsRouter.post('/:id/checkin', (req, res) => {
   const room = db.prepare('SELECT status FROM rooms WHERE hotel_id = ? AND number = ?').get(hotelId, resRow.room_number) as { status: string } | undefined;
   if (room && room.status === 'maintenance') { res.status(409).json({ error: `Room ${resRow.room_number} is under maintenance.` }); return; }
 
-  const { id_type, id_number } = req.body as { id_type?: string; id_number?: string };
-  if (id_type || id_number) {
-    db.prepare('UPDATE guests SET id_type = COALESCE(?, id_type), id_number = COALESCE(?, id_number) WHERE id = ? AND hotel_id = ?').run(
-      id_type ?? null, id_number ?? null, resRow.guest_id, hotelId
+  const {
+    id_type, id_number, dob, gender, address, pincode, post_office, district, state, city,
+    id_verified, id_verification_method, verified_name,
+  } = req.body as {
+    id_type?: string; id_number?: string; dob?: string; gender?: string;
+    address?: string; pincode?: string; post_office?: string; district?: string; state?: string; city?: string;
+    id_verified?: boolean; id_verification_method?: string; verified_name?: string;
+  };
+
+  let normalizedDob = '';
+  if (dob !== undefined && String(dob).trim()) {
+    const ageCheck = parseDobAndCalculateAge(String(dob));
+    if (!ageCheck.valid || ageCheck.age === undefined) {
+      res.status(400).json({ error: ageCheck.error || 'Invalid Date of Birth' });
+      return;
+    }
+    if (ageCheck.age < 18) {
+      res.status(403).json({
+        ageRevoked: true,
+        age: ageCheck.age,
+        error: `Age not enough to check-in (Guest is ${ageCheck.age} years old — minimum 18 required). Check-in revoked.`,
+      });
+      return;
+    }
+    normalizedDob = ageCheck.isoDob!;
+  }
+
+  const chosenIdType = (id_type || 'Aadhaar Card').trim();
+  const rawIdNum = (id_number || '').trim();
+  const isMaskedQrRef = chosenIdType === 'Aadhaar Card' && /^XXXX-XXXX-\d{4}$/i.test(rawIdNum);
+  let normalizedIdNum = rawIdNum;
+  if (rawIdNum && !isMaskedQrRef) {
+    const idCheck = validateGovtIdFormat(chosenIdType, rawIdNum);
+    if (!idCheck.valid) {
+      res.status(400).json({ error: idCheck.error });
+      return;
+    }
+    normalizedIdNum = idCheck.normalized;
+  }
+
+  const verifiedFlag = id_verified ? 1 : 0;
+  const verMethod = (id_verification_method || '').trim();
+  const verifiedAt = verifiedFlag ? new Date().toISOString() : '';
+
+  const existingGuest = db.prepare('SELECT id_locked FROM guests WHERE id = ? AND hotel_id = ?').get(resRow.guest_id, hotelId) as
+    | { id_locked?: number }
+    | undefined;
+
+  if (existingGuest?.id_locked) {
+    db.prepare(
+      `UPDATE guests SET
+        address = COALESCE(NULLIF(?, ''), address),
+        pincode = COALESCE(NULLIF(?, ''), pincode),
+        post_office = COALESCE(NULLIF(?, ''), post_office),
+        district = COALESCE(NULLIF(?, ''), district),
+        state = COALESCE(NULLIF(?, ''), state),
+        city = COALESCE(NULLIF(?, ''), city)
+       WHERE id = ? AND hotel_id = ?`
+    ).run(
+      (address || '').trim(), (pincode || '').trim(), (post_office || '').trim(),
+      (district || '').trim(), (state || '').trim(), (city || district || '').trim(),
+      resRow.guest_id, hotelId
+    );
+  } else {
+    db.prepare(
+      `UPDATE guests SET
+        full_name = COALESCE(NULLIF(?, ''), full_name),
+        id_type = COALESCE(NULLIF(?, ''), id_type),
+        id_number = COALESCE(NULLIF(?, ''), id_number),
+        dob = COALESCE(NULLIF(?, ''), dob),
+        gender = COALESCE(NULLIF(?, ''), gender),
+        address = COALESCE(NULLIF(?, ''), address),
+        pincode = COALESCE(NULLIF(?, ''), pincode),
+        post_office = COALESCE(NULLIF(?, ''), post_office),
+        district = COALESCE(NULLIF(?, ''), district),
+        state = COALESCE(NULLIF(?, ''), state),
+        city = COALESCE(NULLIF(?, ''), city),
+        id_verified = CASE WHEN ? = 1 THEN 1 ELSE id_verified END,
+        id_verification_method = COALESCE(NULLIF(?, ''), id_verification_method),
+        id_verified_at = COALESCE(NULLIF(?, ''), id_verified_at),
+        id_locked = CASE WHEN ? = 1 THEN 1 ELSE id_locked END
+       WHERE id = ? AND hotel_id = ?`
+    ).run(
+      (verified_name || '').trim(), chosenIdType, normalizedIdNum, normalizedDob, (gender || '').trim(),
+      (address || '').trim(), (pincode || '').trim(), (post_office || '').trim(),
+      (district || '').trim(), (state || '').trim(), (city || district || '').trim(),
+      verifiedFlag, verMethod, verifiedAt, verifiedFlag, resRow.guest_id, hotelId
     );
   }
 
-  db.prepare("UPDATE reservations SET status = 'Checked In' WHERE id = ? AND hotel_id = ?").run(resRow.id, hotelId);
+  db.prepare(
+    `UPDATE reservations SET
+      status = 'Checked In',
+      guest_name = COALESCE(NULLIF(?, ''), guest_name),
+      guest_dob = COALESCE(NULLIF(?, ''), guest_dob),
+      guest_address = COALESCE(NULLIF(?, ''), guest_address),
+      guest_pincode = COALESCE(NULLIF(?, ''), guest_pincode),
+      id_verified = CASE WHEN ? = 1 THEN 1 ELSE id_verified END,
+      id_verification_method = COALESCE(NULLIF(?, ''), id_verification_method)
+     WHERE id = ? AND hotel_id = ?`
+  ).run(
+    (verified_name || '').trim(), normalizedDob, (address || '').trim(), (pincode || '').trim(),
+    verifiedFlag, verMethod, resRow.id, hotelId
+  );
   db.prepare("UPDATE rooms SET status = 'occupied', hk_status = 'Clean', notes = NULL WHERE hotel_id = ? AND number = ?").run(hotelId, resRow.room_number);
 
   let folio = db.prepare('SELECT id FROM folios WHERE reservation_id = ? AND hotel_id = ?').get(resRow.id, hotelId) as { id: number } | undefined;
