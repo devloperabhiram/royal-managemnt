@@ -155,11 +155,25 @@ function decodeCanvasWithJsQr(canvas: HTMLCanvasElement, ctx: CanvasRenderingCon
 }
 
 export function GuestVerificationPanel({ value, onChange, allowNameInput = true }: Props) {
-  const [mode, setMode] = useState<'qr' | 'manual'>('qr');
+  const [mode, setMode] = useState<'qr' | 'aadhaar_otp' | 'manual'>('qr');
   const [qrInput, setQrInput] = useState('');
   const [verifying, setVerifying] = useState(false);
   const [verifyError, setVerifyError] = useState('');
   const [verifyNotice, setVerifyNotice] = useState('');
+
+  // Paid KYC gateway capability status (non-secret)
+  const [kycConfig, setKycConfig] = useState<{ configured: boolean; provider: string; env: string } | null>(null);
+  const [otpAadhaar, setOtpAadhaar] = useState('');
+  const [otpRefId, setOtpRefId] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpBusy, setOtpBusy] = useState(false);
+  const [otpMaskedHint, setOtpMaskedHint] = useState('');
+
+  useEffect(() => {
+    api<{ configured: boolean; provider: string; env: string }>('/api/verify/config')
+      .then(cfg => setKycConfig(cfg))
+      .catch(() => setKycConfig({ configured: false, provider: 'none', env: 'sandbox' }));
+  }, []);
 
   // Real-time Phone & Webcam Camera state
   const [scanning, setScanning] = useState(false);
@@ -547,7 +561,106 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
     setVerifyError('');
     setVerifyNotice('');
     setQrInput('');
+    setOtpAadhaar('');
+    setOtpRefId('');
+    setOtpCode('');
+    setOtpMaskedHint('');
     onChange(createEmptyVerificationState(allowNameInput ? '' : value.fullName));
+  };
+
+  const handleSendAadhaarOtp = async () => {
+    setOtpBusy(true);
+    setVerifyError('');
+    setVerifyNotice('');
+    try {
+      const res = await fetch('/api/verify/aadhaar/send-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ id_number: otpAadhaar }),
+      });
+      const data = (await res.json()) as { ok?: boolean; refId?: string; maskedAadhaar?: string; message?: string; error?: string };
+      if (!res.ok || !data.ok || !data.refId) {
+        setVerifyError(data.error || 'Failed to send Aadhaar OTP.');
+        return;
+      }
+      setOtpRefId(data.refId);
+      setOtpMaskedHint(data.maskedAadhaar || '');
+      setVerifyNotice(data.message || 'OTP sent to Aadhaar-linked mobile number.');
+    } catch (err) {
+      setVerifyError(err instanceof Error ? err.message : 'Unable to send OTP.');
+    } finally {
+      setOtpBusy(false);
+    }
+  };
+
+  const handleVerifyAadhaarOtp = async () => {
+    setOtpBusy(true);
+    setVerifyError('');
+    setVerifyNotice('');
+    try {
+      const res = await fetch('/api/verify/aadhaar/verify-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          ref_id: otpRefId,
+          otp: otpCode,
+          full_name: value.fullName,
+          id_number: otpAadhaar,
+        }),
+      });
+      const data = (await res.json()) as VerifyResponse;
+
+      if (data.ageRevoked) {
+        onChange(prev => ({
+          ...prev,
+          verified: false,
+          formatAndAgeValid: false,
+          locked: false,
+          ageRevoked: true,
+          ageRevokeReason: data.error || 'Age not enough to check-in. Check-in revoked.',
+          age: data.age ?? null,
+        }));
+        setVerifyError(data.error || 'Age not enough to check-in. Check-in revoked.');
+        return;
+      }
+
+      if (!res.ok || !data.verified) {
+        setVerifyError(data.error || 'Not Verified: Invalid OTP.');
+        return;
+      }
+
+      const af = data.autofill || {};
+      onChange(prev => ({
+        ...prev,
+        fullName: af.full_name || prev.fullName,
+        dob: af.dob || prev.dob,
+        gender: af.gender || prev.gender,
+        idType: 'Aadhaar Card',
+        idNumber: af.id_number || otpMaskedHint || prev.idNumber,
+        address: af.address || prev.address,
+        pincode: af.pincode || prev.pincode,
+        district: af.district || prev.district,
+        state: af.state || prev.state,
+        verified: true,
+        formatAndAgeValid: true,
+        cryptographicallyVerified: true,
+        verificationScope: data.verificationScope || 'PAID_KYC_API',
+        verificationLabel: data.verificationLabel || 'Verified via Paid Aadhaar OTP API',
+        locked: true,
+        ageRevoked: false,
+        ageRevokeReason: '',
+        age: data.age ?? prev.age,
+      }));
+      setOtpRefId('');
+      setOtpCode('');
+      setVerifyNotice(data.verificationLabel || 'Aadhaar OTP verified and locked.');
+    } catch (err) {
+      setVerifyError(err instanceof Error ? err.message : 'OTP verification failed.');
+    } finally {
+      setOtpBusy(false);
+    }
   };
 
   const idPlaceholder =
@@ -573,9 +686,16 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
       }}
     >
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <ShieldCheck size={17} style={{ color: value.verified ? '#22c55e' : 'var(--gold-accent, #d4af37)' }} />
           <strong style={{ fontSize: '0.88rem' }}>Govt ID Verification, 18+ Age Gate &amp; Address Sync</strong>
+          {kycConfig && (
+            <span className={`badge-tag ${kycConfig.configured ? 'tag-success' : ''}`} style={{ fontSize: '0.7rem' }}>
+              {kycConfig.configured
+                ? `Paid KYC Active: ${kycConfig.provider.toUpperCase()} (${kycConfig.env.toUpperCase()})`
+                : 'Free Mode: QR + Formats & India Post PIN'}
+            </span>
+          )}
         </div>
         {value.locked && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -591,7 +711,7 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
 
       {/* Mode Switcher */}
       {!value.locked && (
-        <div className="segmented-control" style={{ justifySelf: 'start' }}>
+        <div className="segmented-control" style={{ justifySelf: 'start', flexWrap: 'wrap' }}>
           <button
             type="button"
             className={`seg-btn ${mode === 'qr' ? 'active' : ''}`}
@@ -601,10 +721,17 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
           </button>
           <button
             type="button"
+            className={`seg-btn ${mode === 'aadhaar_otp' ? 'active' : ''}`}
+            onClick={() => { stopCamera(); setMode('aadhaar_otp'); setVerifyError(''); }}
+          >
+            Aadhaar OTP (Paid API)
+          </button>
+          <button
+            type="button"
             className={`seg-btn ${mode === 'manual' ? 'active' : ''}`}
             onClick={() => { stopCamera(); setMode('manual'); setVerifyError(''); }}
           >
-            Official Format + DOB Check
+            {kycConfig?.configured ? 'Paid Live ID Verify (DL/Passport/EPIC)' : 'Official Format + DOB Check'}
           </button>
         </div>
       )}
@@ -669,6 +796,71 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
             {verifyNotice}
             {value.age !== null ? ` • Verified Age: ${value.age} yrs (18+ OK)` : ''}
           </span>
+        </div>
+      )}
+
+      {/* Paid Aadhaar OTP Verification Flow */}
+      {!value.locked && mode === 'aadhaar_otp' && (
+        <div
+          style={{
+            display: 'grid',
+            gap: 10,
+            padding: 10,
+            borderRadius: 8,
+            border: '1px solid var(--border-subtle)',
+            background: 'rgba(255,255,255,0.02)',
+          }}
+        >
+          {!kycConfig?.configured && (
+            <div style={{ fontSize: '0.78rem', color: '#f59e0b' }}>
+              Paid KYC provider is not configured in <code>.env</code> yet. Add <code>KYC_PROVIDER</code> (<code>cashfree</code>,{' '}
+              <code>surepass</code>, <code>sandbox</code>, or <code>setu</code>) + API keys to enable live Aadhaar OTP.
+            </div>
+          )}
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'flex-end' }}>
+            <div className="form-group" style={{ flex: '1 1 200px', marginBottom: 0 }}>
+              <label className="form-label">12-Digit Aadhaar Number *</label>
+              <input
+                className="form-input"
+                maxLength={14}
+                value={otpAadhaar}
+                onChange={e => setOtpAadhaar(e.target.value.replace(/[^\d\s-]/g, ''))}
+                placeholder="12-digit Aadhaar Number"
+              />
+            </div>
+            <button
+              type="button"
+              className="btn btn-gold btn-sm"
+              disabled={otpBusy || !otpAadhaar.trim() || !kycConfig?.configured}
+              onClick={() => void handleSendAadhaarOtp()}
+            >
+              {otpBusy && !otpRefId ? 'Sending OTP...' : otpRefId ? 'Resend Aadhaar OTP' : 'Send Aadhaar OTP'}
+            </button>
+          </div>
+
+          {otpRefId && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'flex-end' }}>
+              <div className="form-group" style={{ flex: '1 1 180px', marginBottom: 0 }}>
+                <label className="form-label">Enter 6-Digit UIDAI OTP ({otpMaskedHint}) *</label>
+                <input
+                  className="form-input"
+                  maxLength={8}
+                  value={otpCode}
+                  onChange={e => setOtpCode(e.target.value.replace(/\D/g, ''))}
+                  placeholder="6-digit OTP"
+                />
+              </div>
+              <button
+                type="button"
+                className="btn btn-gold btn-sm"
+                disabled={otpBusy || otpCode.length < 4}
+                onClick={() => void handleVerifyAadhaarOtp()}
+              >
+                {otpBusy ? 'Verifying...' : 'Verify OTP & Auto-Fill'}
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -871,7 +1063,11 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
             disabled={verifying || !value.idType || !value.idNumber.trim() || !value.dob}
             onClick={() => void applyVerificationResult({ mode: 'manual' })}
           >
-            {verifying ? 'Checking...' : 'Validate Official Format, 18+ Age & Lock'}
+            {verifying
+              ? 'Verifying...'
+              : kycConfig?.configured
+                ? `Verify Live (${kycConfig.provider.toUpperCase()}) & Lock`
+                : 'Validate Official Format, 18+ Age & Lock'}
           </button>
         </div>
       )}

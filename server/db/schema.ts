@@ -1156,4 +1156,21 @@ CREATE TABLE IF NOT EXISTS pending_email_changes (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS kyc_verifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  hotel_id TEXT,
+  provider TEXT NOT NULL,
+  env TEXT NOT NULL DEFAULT 'sandbox',
+  id_type TEXT NOT NULL,
+  masked_id_number TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('verified', 'rejected', 'age_revoked', 'error')),
+  billable INTEGER NOT NULL DEFAULT 0,
+  age_checked INTEGER,
+  verified_name TEXT NOT NULL DEFAULT '',
+  performed_by TEXT NOT NULL DEFAULT '',
+  error_reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 `;
