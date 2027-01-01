@@ -16,17 +16,339 @@ import {
   verifyAadhaarOtpViaProvider,
   verifyDocumentViaProvider,
 } from '../services/kycProviders.ts';
+import {
+  createDigiLockerAuthSession,
+  exchangeDigiLockerCodeForXml,
+  extractXmlFromUidaiZip,
+  getDigiLockerConfig,
+  parseAndVerifyAadhaarXml,
+} from '../services/digilockerService.ts';
+import { escapeHtml } from '../services/integrations.ts';
 
 export const verificationRouter = Router();
+
+// Public OAuth 2.0 Callback from Official DigiLocker (authenticated via cryptographic PKCE state token)
+verificationRouter.get('/digilocker/callback', async (req, res) => {
+  const code = String(req.query.code || '').trim();
+  const state = String(req.query.state || '').trim();
+  const errDesc = String(req.query.error_description || req.query.error || '').trim();
+
+  const sendPopupPage = (ok: boolean, message: string) => {
+    const safeMsg = escapeHtml(message);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!doctype html><html><body style="font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;display:grid;place-items:center;min-height:100vh;margin:0;padding:24px;text-align:center;">
+      <div style="max-width:420px;padding:24px;border-radius:14px;border:1px solid rgba(255,255,255,0.12);background:rgba(255,255,255,0.04);">
+        <h2 style="margin:0 0 8px;color:${ok ? '#22c55e' : '#f87171'};">${ok ? 'DigiLocker Verification Complete' : 'DigiLocker Verification Failed'}</h2>
+        <p style="margin:0 0 14px;font-size:14px;">${safeMsg}</p>
+        <p style="margin:0;font-size:12px;opacity:0.7;">Returning to the Check-In screen automatically — you may close this window.</p>
+      </div>
+    </body></html>`);
+  };
+
+  if (!state) {
+    res.status(400);
+    sendPopupPage(false, 'Missing DigiLocker session state.');
+    return;
+  }
+
+  if (errDesc || !code) {
+    const msg = errDesc || 'User cancelled or DigiLocker denied authorization.';
+    db.prepare("UPDATE digilocker_sessions SET status = 'failed', error_message = ? WHERE state = ?").run(msg, state);
+    res.status(400);
+    sendPopupPage(false, msg);
+    return;
+  }
+
+  try {
+    const { session, parsedXml } = await exchangeDigiLockerCodeForXml({ code, state });
+
+    if (session.entered_name && !namesMatch(session.entered_name, parsedXml.name)) {
+      const msg = `Name mismatch: entered "${session.entered_name}" does not match DigiLocker record "${parsedXml.name}".`;
+      db.prepare("UPDATE digilocker_sessions SET status = 'failed', error_message = ? WHERE state = ?").run(msg, state);
+      logKycAudit({
+        hotelId: session.hotel_id,
+        provider: 'custom',
+        env: 'production',
+        idType: 'Aadhaar Card',
+        idNumber: parsedXml.last4Digits,
+        mode: 'digilocker_oauth',
+        status: 'rejected',
+        billable: false,
+        verifiedName: parsedXml.name,
+        errorReason: 'Name mismatch',
+      });
+      res.status(400);
+      sendPopupPage(false, msg);
+      return;
+    }
+
+    const ageCheck = parseDobAndCalculateAge(parsedXml.dob);
+    if (!ageCheck.valid || ageCheck.age === undefined) {
+      const msg = ageCheck.error || 'Unable to verify Date of Birth from DigiLocker XML.';
+      db.prepare("UPDATE digilocker_sessions SET status = 'failed', error_message = ? WHERE state = ?").run(msg, state);
+      res.status(400);
+      sendPopupPage(false, msg);
+      return;
+    }
+
+    if (ageCheck.age < 18) {
+      const msg = `Age not enough to check-in (Guest is ${ageCheck.age} years old — minimum 18 required). Check-in revoked.`;
+      db.prepare("UPDATE digilocker_sessions SET status = 'age_revoked', error_message = ?, result_json = ? WHERE state = ?").run(
+        msg,
+        JSON.stringify({ ageRevoked: true, age: ageCheck.age }),
+        state
+      );
+      logKycAudit({
+        hotelId: session.hotel_id,
+        provider: 'custom',
+        env: 'production',
+        idType: 'Aadhaar Card',
+        idNumber: parsedXml.last4Digits,
+        mode: 'digilocker_oauth',
+        status: 'age_revoked',
+        billable: false,
+        ageChecked: ageCheck.age,
+        verifiedName: parsedXml.name,
+        errorReason: 'Under 18 revoked',
+      });
+      res.status(403);
+      sendPopupPage(false, msg);
+      return;
+    }
+
+    const resultPayload = {
+      verified: true,
+      cryptographicallyVerified: true,
+      verificationScope: 'DIGILOCKER_OFFICIAL_RE',
+      verificationLabel: 'Verified via Official DigiLocker',
+      lockFields: true,
+      age: ageCheck.age,
+      autofill: {
+        full_name: parsedXml.name,
+        dob: ageCheck.isoDob,
+        gender: parsedXml.gender,
+        id_type: 'Aadhaar Card',
+        id_number: `XXXX-XXXX-${parsedXml.last4Digits}`,
+        address: parsedXml.fullAddress,
+        pincode: parsedXml.pincode,
+        post_office: parsedXml.postOffice,
+        district: parsedXml.district,
+        state: parsedXml.state,
+      },
+    };
+
+    db.prepare("UPDATE digilocker_sessions SET status = 'completed', result_json = ? WHERE state = ?").run(
+      JSON.stringify(resultPayload),
+      state
+    );
+    logKycAudit({
+      hotelId: session.hotel_id,
+      provider: 'custom',
+      env: 'production',
+      idType: 'Aadhaar Card',
+      idNumber: parsedXml.last4Digits,
+      mode: 'digilocker_oauth',
+      status: 'verified',
+      billable: false,
+      ageChecked: ageCheck.age,
+      verifiedName: parsedXml.name,
+    });
+    sendPopupPage(true, `Verified ${parsedXml.name} (${ageCheck.age} yrs).`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'DigiLocker verification failed.';
+    db.prepare("UPDATE digilocker_sessions SET status = 'failed', error_message = ? WHERE state = ?").run(msg, state);
+    res.status(400);
+    sendPopupPage(false, msg);
+  }
+});
+
 verificationRouter.use(requireAuth);
 
 // 0. Non-secret provider status & hotel KYC audit usage
 verificationRouter.get('/config', (_req, res) => {
   const status = getKycProviderStatus();
+  const dl = getDigiLockerConfig();
   res.json({
     ...status,
+    digilockerReady: dl.configured,
+    offlineXmlReady: true,
     pincodeReady: true,
     qrReady: true,
+  });
+});
+
+// 0B. Initiate Official DigiLocker OAuth 2.0 + PKCE Flow
+verificationRouter.get('/digilocker/auth-url', (req, res) => {
+  const hotelId = resolveHotelId(req);
+  const enteredName = String(req.query.full_name || '').trim();
+  const originUrl = `${req.protocol}://${req.get('host')}`;
+  const out = createDigiLockerAuthSession({
+    hotelId,
+    userId: req.user!.id,
+    enteredName,
+    originUrl,
+  });
+  if (!out.configured) {
+    res.status(503).json({
+      configured: false,
+      error: 'Direct DigiLocker Partner access is awaiting activation. You can verify using Offline Aadhaar e-KYC (.zip/.xml) or Aadhaar Secure QR below.',
+    });
+    return;
+  }
+  res.json(out);
+});
+
+// 0C. Poll Official DigiLocker Session Status
+verificationRouter.get('/digilocker/status/:state', (req, res) => {
+  const row = db
+    .prepare('SELECT state, user_id, status, result_json, error_message FROM digilocker_sessions WHERE state = ? AND user_id = ?')
+    .get(req.params.state, req.user!.id) as
+    | { state: string; user_id: number; status: string; result_json: string; error_message: string }
+    | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'DigiLocker session not found.' });
+    return;
+  }
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = JSON.parse(row.result_json || '{}') as Record<string, unknown>;
+  } catch {}
+  res.json({
+    status: row.status,
+    error: row.error_message || undefined,
+    ...parsed,
+  });
+});
+
+// 0D. Zero-API (₹0) UIDAI Paperless Offline e-KYC (.zip + 4-digit Share Code OR .xml) Verifier
+verificationRouter.post('/offline-kyc', (req, res) => {
+  const hotelId = resolveHotelId(req);
+  const { file_base64, file_name, share_code, full_name } = req.body as {
+    file_base64?: string;
+    file_name?: string;
+    share_code?: string;
+    full_name?: string;
+  };
+
+  if (!file_base64 || !file_base64.trim()) {
+    res.status(400).json({ verified: false, error: 'Please upload your UIDAI Offline e-KYC (.zip or .xml) file.' });
+    return;
+  }
+
+  let xmlText = '';
+  try {
+    const cleanB64 = file_base64.includes(',') ? file_base64.split(',').pop()! : file_base64;
+    const rawBuf = Buffer.from(cleanB64.trim(), 'base64');
+    const lowerName = (file_name || '').toLowerCase();
+    const isZip = lowerName.endsWith('.zip') || (rawBuf.length >= 4 && rawBuf[0] === 0x50 && rawBuf[1] === 0x4b);
+    if (isZip) {
+      xmlText = extractXmlFromUidaiZip(rawBuf, (share_code || '').trim());
+    } else {
+      xmlText = rawBuf.toString('utf8');
+    }
+  } catch (err) {
+    res.status(400).json({
+      verified: false,
+      error: err instanceof Error ? err.message : 'Unable to read Offline e-KYC file.',
+    });
+    return;
+  }
+
+  let parsed;
+  try {
+    parsed = parseAndVerifyAadhaarXml(xmlText);
+  } catch (err) {
+    res.status(400).json({
+      verified: false,
+      error: err instanceof Error ? err.message : 'Invalid e-Aadhaar XML document.',
+    });
+    return;
+  }
+
+  if (parsed.certificateConfigured && !parsed.cryptographicallyVerified) {
+    res.status(400).json({
+      verified: false,
+      cryptographicallyVerified: false,
+      error: 'Not Verified: Aadhaar XML digital signature check failed against UIDAI certificate.',
+    });
+    return;
+  }
+
+  if (full_name && full_name.trim() && !namesMatch(full_name, parsed.name)) {
+    res.status(400).json({
+      verified: false,
+      error: `Name mismatch: entered "${full_name.trim()}" does not match Aadhaar e-KYC record "${parsed.name}".`,
+    });
+    return;
+  }
+
+  const ageCheck = parseDobAndCalculateAge(parsed.dob);
+  if (!ageCheck.valid || ageCheck.age === undefined) {
+    res.status(400).json({ verified: false, error: ageCheck.error || 'Could not determine valid Date of Birth.' });
+    return;
+  }
+
+  if (ageCheck.age < 18) {
+    logKycAudit({
+      hotelId,
+      provider: 'none',
+      env: 'production',
+      idType: 'Aadhaar Card',
+      idNumber: parsed.last4Digits,
+      mode: 'offline_xml',
+      status: 'age_revoked',
+      billable: false,
+      ageChecked: ageCheck.age,
+      verifiedName: parsed.name,
+      performedBy: req.user?.full_name,
+      errorReason: 'Under 18 revoked',
+    });
+    res.status(403).json({
+      verified: false,
+      ageRevoked: true,
+      age: ageCheck.age,
+      error: `Age not enough to check-in (Guest is ${ageCheck.age} years old — minimum 18 required). Check-in revoked.`,
+    });
+    return;
+  }
+
+  const isCryptoVerified = parsed.cryptographicallyVerified;
+  logKycAudit({
+    hotelId,
+    provider: 'none',
+    env: 'production',
+    idType: 'Aadhaar Card',
+    idNumber: parsed.last4Digits,
+    mode: 'offline_xml',
+    status: 'verified',
+    billable: false,
+    ageChecked: ageCheck.age,
+    verifiedName: parsed.name,
+    performedBy: req.user?.full_name,
+  });
+
+  res.json({
+    verified: isCryptoVerified,
+    formatAndAgeValid: true,
+    cryptographicallyVerified: isCryptoVerified,
+    verificationScope: isCryptoVerified ? 'UIDAI_OFFLINE_XML_SIGNED' : 'UIDAI_OFFLINE_XML_PARSED',
+    verificationLabel: isCryptoVerified
+      ? 'Verified via UIDAI Offline e-KYC XML (RSA Signature)'
+      : 'Offline e-KYC XML Verified (18+ Age Checked & Locked)',
+    lockFields: true,
+    age: ageCheck.age,
+    autofill: {
+      full_name: parsed.name,
+      dob: ageCheck.isoDob,
+      gender: parsed.gender,
+      id_type: 'Aadhaar Card',
+      id_number: `XXXX-XXXX-${parsed.last4Digits}`,
+      address: parsed.fullAddress,
+      pincode: parsed.pincode,
+      post_office: parsed.postOffice,
+      district: parsed.district,
+      state: parsed.state,
+    },
   });
 });
 

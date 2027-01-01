@@ -1173,4 +1173,18 @@ CREATE TABLE IF NOT EXISTS kyc_verifications (
   error_reason TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS digilocker_sessions (
+  state TEXT PRIMARY KEY,
+  hotel_id TEXT,
+  user_id INTEGER NOT NULL,
+  entered_name TEXT NOT NULL DEFAULT '',
+  code_verifier TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'completed', 'failed', 'age_revoked')),
+  result_json TEXT NOT NULL DEFAULT '{}',
+  error_message TEXT NOT NULL DEFAULT '',
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 `;

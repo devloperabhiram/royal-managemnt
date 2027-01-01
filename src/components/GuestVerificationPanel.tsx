@@ -8,6 +8,8 @@ import {
   CheckCircle2,
   XCircle,
   RotateCcw,
+  Upload,
+  ExternalLink,
 } from 'lucide-react';
 import { api } from '../api/client.ts';
 
@@ -103,17 +105,233 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
   const [verifyError, setVerifyError] = useState('');
   const [verifyNotice, setVerifyNotice] = useState('');
 
-  // Aadhaar OTP state (default check-in verification flow)
+  // Aadhaar OTP state
   const [otpRefId, setOtpRefId] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [otpBusy, setOtpBusy] = useState(false);
   const [otpMaskedHint, setOtpMaskedHint] = useState('');
+
+  // Direct Official DigiLocker OAuth state
+  const [dlBusy, setDlBusy] = useState(false);
+  const [dlReady, setDlReady] = useState(false);
+  const [otpReady, setOtpReady] = useState(false);
+  const dlPollRef = useRef<number | null>(null);
+  const dlPopupRef = useRef<Window | null>(null);
+
+  // Offline e-KYC (.zip / .xml) state — zero API calls required
+  const [offlineFileB64, setOfflineFileB64] = useState('');
+  const [offlineFileName, setOfflineFileName] = useState('');
+  const [offlineShareCode, setOfflineShareCode] = useState('');
+  const [offlineBusy, setOfflineBusy] = useState(false);
 
   // Pincode lookup state
   const [pinLoading, setPinLoading] = useState(false);
   const [pinError, setPinError] = useState('');
   const [pinPlaces, setPinPlaces] = useState<PincodePlace[]>([]);
   const lastFetchedPin = useRef('');
+
+  useEffect(() => {
+    api<{ configured: boolean; digilockerReady?: boolean }>('/api/verify/config')
+      .then(cfg => {
+        setDlReady(Boolean(cfg.digilockerReady));
+        setOtpReady(Boolean(cfg.configured));
+      })
+      .catch(() => {
+        setDlReady(false);
+        setOtpReady(false);
+      });
+
+    return () => {
+      if (dlPollRef.current) window.clearInterval(dlPollRef.current);
+    };
+  }, []);
+
+  const applySuccessResponse = useCallback(
+    (data: VerifyResponse, fallbackLabel: string) => {
+      const af = data.autofill || {};
+      onChange(prev => ({
+        ...prev,
+        fullName: af.full_name || prev.fullName,
+        dob: af.dob || prev.dob,
+        gender: af.gender || prev.gender,
+        idType: af.id_type || prev.idType,
+        idNumber: af.id_number || prev.idNumber,
+        address: af.address || prev.address,
+        pincode: af.pincode || prev.pincode,
+        postOffice: af.post_office || prev.postOffice,
+        district: af.district || prev.district,
+        state: af.state || prev.state,
+        verified: Boolean(data.verified),
+        formatAndAgeValid: Boolean(data.formatAndAgeValid || data.verified),
+        cryptographicallyVerified: Boolean(data.cryptographicallyVerified),
+        verificationScope: data.verificationScope || '',
+        verificationLabel: data.verificationLabel || fallbackLabel,
+        locked: Boolean(data.lockFields ?? true),
+        ageRevoked: false,
+        ageRevokeReason: '',
+        age: data.age ?? prev.age,
+      }));
+      setVerifyNotice(data.verificationLabel || fallbackLabel);
+    },
+    [onChange]
+  );
+
+  const applyAgeRevoke = useCallback(
+    (errorMsg: string, ageVal?: number) => {
+      onChange(prev => ({
+        ...prev,
+        verified: false,
+        formatAndAgeValid: false,
+        locked: false,
+        ageRevoked: true,
+        ageRevokeReason: errorMsg || 'Age not enough to check-in (minimum 18 years required). Check-in revoked.',
+        age: ageVal ?? null,
+      }));
+      setVerifyError(errorMsg || 'Age not enough to check-in. Check-in revoked.');
+    },
+    [onChange]
+  );
+
+  const pollDigiLockerState = useCallback(
+    async (stateToken: string) => {
+      try {
+        const st = await api<VerifyResponse & { status: string }>(`/api/verify/digilocker/status/${encodeURIComponent(stateToken)}`);
+        if (st.status === 'pending') return false;
+        if (dlPollRef.current) {
+          window.clearInterval(dlPollRef.current);
+          dlPollRef.current = null;
+        }
+        try {
+          if (dlPopupRef.current && !dlPopupRef.current.closed) {
+            dlPopupRef.current.close();
+          }
+        } catch {
+          // Ignore popup close restriction
+        }
+        dlPopupRef.current = null;
+        setDlBusy(false);
+
+        if (st.status === 'age_revoked' || st.ageRevoked) {
+          applyAgeRevoke(st.error || 'Age not enough to check-in. Check-in revoked.', st.age);
+          return true;
+        }
+        if (st.status === 'completed' && st.verified) {
+          applySuccessResponse(st, 'Verified via Official DigiLocker');
+          return true;
+        }
+        setVerifyError(st.error || 'DigiLocker verification did not complete.');
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [applyAgeRevoke, applySuccessResponse]
+  );
+
+  useEffect(() => {
+    const onMsg = (ev: MessageEvent) => {
+      if (ev.origin !== window.location.origin) return;
+      const d = ev.data as { type?: string; state?: string } | null;
+      if (d?.type === 'digilocker_result' && d.state) {
+        void pollDigiLockerState(d.state);
+      }
+    };
+    window.addEventListener('message', onMsg);
+    return () => window.removeEventListener('message', onMsg);
+  }, [pollDigiLockerState]);
+
+  const handleStartDigiLocker = async () => {
+    setDlBusy(true);
+    setVerifyError('');
+    setVerifyNotice('');
+    try {
+      const res = await fetch(`/api/verify/digilocker/auth-url?full_name=${encodeURIComponent(value.fullName)}`, {
+        credentials: 'include',
+      });
+      const data = (await res.json()) as { configured?: boolean; authUrl?: string; state?: string; error?: string };
+      if (!res.ok || !data.configured || !data.authUrl || !data.state) {
+        setDlBusy(false);
+        setVerifyError(data.error || 'Official DigiLocker login is awaiting partner activation.');
+        return;
+      }
+
+      const popup = window.open(data.authUrl, 'digilocker_oauth', 'width=520,height=680');
+      if (!popup) {
+        setDlBusy(false);
+        setVerifyError('Popup blocked by browser. Please allow popups for DigiLocker verification.');
+        return;
+      }
+      dlPopupRef.current = popup;
+
+      const stateToken = data.state;
+      if (dlPollRef.current) window.clearInterval(dlPollRef.current);
+      dlPollRef.current = window.setInterval(() => {
+        void pollDigiLockerState(stateToken).then(done => {
+          if (!done && popup.closed) {
+            if (dlPollRef.current) {
+              window.clearInterval(dlPollRef.current);
+              dlPollRef.current = null;
+            }
+            setDlBusy(false);
+          }
+        });
+      }, 1500);
+    } catch (err) {
+      setDlBusy(false);
+      setVerifyError(err instanceof Error ? err.message : 'Unable to start DigiLocker verification.');
+    }
+  };
+
+  const handleOfflineFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setVerifyError('');
+    setOfflineFileName(file.name);
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setOfflineFileB64(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  const handleVerifyOfflineKyc = async () => {
+    setOfflineBusy(true);
+    setVerifyError('');
+    setVerifyNotice('');
+    try {
+      const res = await fetch('/api/verify/offline-kyc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          file_base64: offlineFileB64,
+          file_name: offlineFileName,
+          share_code: offlineShareCode,
+          full_name: value.fullName,
+        }),
+      });
+      const data = (await res.json()) as VerifyResponse;
+      if (data.ageRevoked) {
+        applyAgeRevoke(data.error || 'Age not enough to check-in. Check-in revoked.', data.age);
+        return;
+      }
+      if (!res.ok || !(data.verified || data.formatAndAgeValid)) {
+        setVerifyError(data.error || 'Offline Aadhaar e-KYC verification failed.');
+        return;
+      }
+      applySuccessResponse(data, 'Offline e-KYC Verified & Locked');
+      setOfflineFileB64('');
+      setOfflineFileName('');
+      setOfflineShareCode('');
+    } catch (err) {
+      setVerifyError(err instanceof Error ? err.message : 'Failed to process Offline e-KYC file.');
+    } finally {
+      setOfflineBusy(false);
+    }
+  };
 
   const handleManualVerify = useCallback(async () => {
     setVerifying(true);
@@ -135,16 +353,7 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
       const data = (await res.json()) as VerifyResponse;
 
       if (data.ageRevoked) {
-        onChange(prev => ({
-          ...prev,
-          verified: false,
-          formatAndAgeValid: false,
-          locked: false,
-          ageRevoked: true,
-          ageRevokeReason: data.error || 'Age not enough to check-in (minimum 18 years required). Check-in revoked.',
-          age: data.age ?? null,
-        }));
-        setVerifyError(data.error || 'Age not enough to check-in. Check-in revoked.');
+        applyAgeRevoke(data.error || 'Age not enough to check-in. Check-in revoked.', data.age);
         return;
       }
 
@@ -154,36 +363,13 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
         return;
       }
 
-      const af = data.autofill || {};
-      onChange(prev => ({
-        ...prev,
-        fullName: af.full_name || prev.fullName,
-        dob: af.dob || prev.dob,
-        gender: af.gender || prev.gender,
-        idType: af.id_type || prev.idType,
-        idNumber: af.id_number || prev.idNumber,
-        address: af.address || prev.address,
-        pincode: af.pincode || prev.pincode,
-        postOffice: af.post_office || prev.postOffice,
-        district: af.district || prev.district,
-        state: af.state || prev.state,
-        verified: Boolean(data.verified),
-        formatAndAgeValid: Boolean(data.formatAndAgeValid || data.verified),
-        cryptographicallyVerified: Boolean(data.cryptographicallyVerified),
-        verificationScope: data.verificationScope || '',
-        verificationLabel: data.verificationLabel || 'Verified',
-        locked: Boolean(data.lockFields ?? true),
-        ageRevoked: false,
-        ageRevokeReason: '',
-        age: data.age ?? prev.age,
-      }));
-      setVerifyNotice(data.verificationLabel || 'Identity verified and locked.');
+      applySuccessResponse(data, 'Identity verified and locked.');
     } catch (err) {
       setVerifyError(err instanceof Error ? err.message : 'Verification failed');
     } finally {
       setVerifying(false);
     }
-  }, [value.fullName, value.idType, value.idNumber, value.dob, onChange]);
+  }, [value.fullName, value.idType, value.idNumber, value.dob, applyAgeRevoke, applySuccessResponse]);
 
   const handleSendAadhaarOtp = async () => {
     setOtpBusy(true);
@@ -236,16 +422,7 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
       const data = (await res.json()) as VerifyResponse;
 
       if (data.ageRevoked) {
-        onChange(prev => ({
-          ...prev,
-          verified: false,
-          formatAndAgeValid: false,
-          locked: false,
-          ageRevoked: true,
-          ageRevokeReason: data.error || 'Age not enough to check-in (minimum 18 years required). Check-in revoked.',
-          age: data.age ?? null,
-        }));
-        setVerifyError(data.error || 'Age not enough to check-in. Check-in revoked.');
+        applyAgeRevoke(data.error || 'Age not enough to check-in. Check-in revoked.', data.age);
         return;
       }
 
@@ -254,31 +431,9 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
         return;
       }
 
-      const af = data.autofill || {};
-      onChange(prev => ({
-        ...prev,
-        fullName: af.full_name || prev.fullName,
-        dob: af.dob || prev.dob,
-        gender: af.gender || prev.gender,
-        idType: 'Aadhaar Card',
-        idNumber: af.id_number || otpMaskedHint || prev.idNumber,
-        address: af.address || prev.address,
-        pincode: af.pincode || prev.pincode,
-        district: af.district || prev.district,
-        state: af.state || prev.state,
-        verified: true,
-        formatAndAgeValid: true,
-        cryptographicallyVerified: true,
-        verificationScope: data.verificationScope || 'PAID_KYC_API',
-        verificationLabel: data.verificationLabel || 'Aadhaar OTP Verified',
-        locked: true,
-        ageRevoked: false,
-        ageRevokeReason: '',
-        age: data.age ?? prev.age,
-      }));
+      applySuccessResponse(data, 'Aadhaar OTP verified and locked.');
       setOtpRefId('');
       setOtpCode('');
-      setVerifyNotice(data.verificationLabel || 'Aadhaar OTP verified and locked.');
     } catch (err) {
       setVerifyError(err instanceof Error ? err.message : 'OTP verification failed.');
     } finally {
@@ -324,6 +479,9 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
     setOtpRefId('');
     setOtpCode('');
     setOtpMaskedHint('');
+    setOfflineFileB64('');
+    setOfflineFileName('');
+    setOfflineShareCode('');
     onChange(createEmptyVerificationState(allowNameInput ? '' : value.fullName));
   };
 
@@ -351,7 +509,7 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <ShieldCheck size={17} style={{ color: value.verified ? '#22c55e' : 'var(--gold-accent, #d4af37)' }} />
-          <strong style={{ fontSize: '0.88rem' }}>Guest Identity &amp; Aadhaar OTP Verification</strong>
+          <strong style={{ fontSize: '0.88rem' }}>Guest Identity &amp; DigiLocker / Aadhaar Verification</strong>
         </div>
         {value.locked && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -429,7 +587,7 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
         </div>
       )}
 
-      {/* Core Identity Inputs (Default: Aadhaar OTP Flow) */}
+      {/* Core Identity Inputs */}
       <div className="modal-grid-2" style={{ gap: 10 }}>
         {allowNameInput && (
           <div className="form-group">
@@ -465,7 +623,7 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
               onChange(prev => ({ ...prev, idType: e.target.value, idNumber: '' }));
             }}
           >
-            <option value="Aadhaar Card">Aadhaar Card (OTP Verification)</option>
+            <option value="Aadhaar Card">Aadhaar Card (DigiLocker / e-KYC / OTP)</option>
             <option value="Passport">Passport</option>
             <option value="Driving License">Driving License</option>
             <option value="Voter ID (EPIC)">Voter ID (EPIC)</option>
@@ -496,7 +654,7 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
 
         <div className="form-group">
           <label className="form-label">
-            Date of Birth (18+ Check) {!isAadhaar ? '*' : '(Auto-filled on OTP Verify)'}{' '}
+            Date of Birth (18+ Check) {!isAadhaar ? '*' : '(Auto-filled on Verification)'}{' '}
             {value.locked && <Lock size={11} style={{ display: 'inline', marginLeft: 4 }} />}
           </label>
           <input
@@ -511,18 +669,32 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
         </div>
       </div>
 
-      {/* Default Aadhaar OTP Action Bar */}
+      {/* Direct DigiLocker OAuth + Zero-API Offline e-KYC + OTP Actions */}
       {!value.locked && isAadhaar && (
         <div style={{ display: 'grid', gap: 10 }}>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-            <button
-              type="button"
-              className="btn btn-gold btn-sm"
-              disabled={otpBusy || !value.idNumber.trim()}
-              onClick={() => void handleSendAadhaarOtp()}
-            >
-              {otpBusy && !otpRefId ? 'Sending OTP...' : otpRefId ? 'Resend Aadhaar OTP' : 'Send Aadhaar OTP'}
-            </button>
+            {dlReady && (
+              <button type="button" className="btn btn-gold btn-sm" disabled={dlBusy} onClick={() => void handleStartDigiLocker()}>
+                <ExternalLink size={13} /> {dlBusy ? 'Waiting for DigiLocker...' : 'Verify with Official DigiLocker'}
+              </button>
+            )}
+
+            {otpReady && (
+              <button
+                type="button"
+                className="btn btn-gold btn-sm"
+                disabled={otpBusy || !value.idNumber.trim()}
+                onClick={() => void handleSendAadhaarOtp()}
+              >
+                {otpBusy && !otpRefId ? 'Sending OTP...' : otpRefId ? 'Resend Aadhaar OTP' : 'Send Aadhaar OTP'}
+              </button>
+            )}
+
+            {!dlReady && (
+              <button type="button" className="btn btn-outline btn-sm" disabled={dlBusy} onClick={() => void handleStartDigiLocker()}>
+                <ExternalLink size={13} /> Official DigiLocker Login
+              </button>
+            )}
           </div>
 
           {otpRefId && (
@@ -547,6 +719,41 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
               </button>
             </div>
           )}
+
+          {/* Zero-API Local UIDAI Paperless Offline e-KYC (.zip / .xml) */}
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: 8,
+              alignItems: 'center',
+              padding: 10,
+              borderRadius: 8,
+              border: '1px dashed var(--border-subtle)',
+              background: 'rgba(255,255,255,0.02)',
+            }}
+          >
+            <label className="btn btn-outline btn-sm" style={{ cursor: 'pointer', marginBottom: 0 }}>
+              <Upload size={13} /> {offlineFileName ? `Selected: ${offlineFileName}` : 'Upload Aadhaar Offline e-KYC (.zip / .xml)'}
+              <input type="file" accept=".zip,.xml,application/zip,text/xml,application/xml" style={{ display: 'none' }} onChange={handleOfflineFileSelect} />
+            </label>
+            <input
+              className="form-input"
+              style={{ flex: '0 1 150px', fontSize: '0.8rem' }}
+              maxLength={8}
+              value={offlineShareCode}
+              onChange={e => setOfflineShareCode(e.target.value.trim())}
+              placeholder="4-digit Share Code"
+            />
+            <button
+              type="button"
+              className="btn btn-gold btn-sm"
+              disabled={offlineBusy || !offlineFileB64}
+              onClick={() => void handleVerifyOfflineKyc()}
+            >
+              {offlineBusy ? 'Verifying...' : 'Verify e-KYC & Auto-Fill'}
+            </button>
+          </div>
         </div>
       )}
 
