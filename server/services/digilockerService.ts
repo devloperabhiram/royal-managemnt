@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
+import forge from 'node-forge';
 import { db } from '../db/client.ts';
 import { loadUidaiCertificates } from './verificationEngine.ts';
 
@@ -439,4 +440,241 @@ export async function exchangeDigiLockerCodeForXml(params: {
 
   const parsedXml = parseAndVerifyAadhaarXml(xmlBody);
   return { session: row, parsedXml };
+}
+
+// ============================================================================
+// UIDAI e-AADHAAR PDF DIGITAL SIGNATURE (/ByteRange + PKCS#7) & TEXT VERIFIER
+// ============================================================================
+export interface PdfSignatureVerificationResult {
+  hasSignature: boolean;
+  signatureValid: boolean;
+  signerSubject: string;
+  signerIssuer: string;
+  error?: string;
+}
+
+function sliceExactDerSequence(padded: Buffer): Buffer {
+  if (padded.length < 4 || padded[0] !== 0x30) {
+    throw new Error('Malformed PKCS#7 DER signature payload.');
+  }
+  const lenByte = padded[1];
+  let headerLen = 2;
+  let contentLen = 0;
+  if ((lenByte & 0x80) === 0) {
+    contentLen = lenByte;
+  } else {
+    const numBytes = lenByte & 0x7f;
+    if (numBytes === 0 || numBytes > 4 || padded.length < 2 + numBytes) {
+      throw new Error('Malformed PKCS#7 DER length.');
+    }
+    headerLen = 2 + numBytes;
+    for (let i = 0; i < numBytes; i++) {
+      contentLen = (contentLen << 8) | padded[2 + i];
+    }
+  }
+  const totalLen = headerLen + contentLen;
+  if (totalLen <= headerLen || totalLen > padded.length) {
+    throw new Error('Truncated PKCS#7 DER signature block.');
+  }
+  return padded.subarray(0, totalLen);
+}
+
+const HASH_OID_MAP: Record<string, string> = {
+  '1.3.14.3.2.26': 'sha1',
+  '2.16.840.1.101.3.4.2.1': 'sha256',
+  '2.16.840.1.101.3.4.2.2': 'sha384',
+  '2.16.840.1.101.3.4.2.3': 'sha512',
+};
+
+export function verifyPdfDigitalSignature(pdfBuf: Buffer): PdfSignatureVerificationResult {
+  if (!pdfBuf || pdfBuf.length < 64 || !pdfBuf.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
+    throw new Error('Invalid PDF file header.');
+  }
+  if (pdfBuf.length > 3.5 * 1024 * 1024) {
+    throw new Error('PDF file exceeds 3.5 MB limit.');
+  }
+
+  const latin = pdfBuf.toString('latin1');
+  const byteRangeMatches = [...latin.matchAll(/\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]/g)];
+  if (byteRangeMatches.length === 0) {
+    return { hasSignature: false, signatureValid: false, signerSubject: '', signerIssuer: '' };
+  }
+
+  const lastBr = byteRangeMatches[byteRangeMatches.length - 1];
+  const b1 = Number(lastBr[1]);
+  const l1 = Number(lastBr[2]);
+  const b2 = Number(lastBr[3]);
+  const l2 = Number(lastBr[4]);
+
+  if (b1 !== 0 || l1 <= 0 || l2 <= 0 || b1 + l1 >= b2 || b2 + l2 > pdfBuf.length) {
+    return {
+      hasSignature: true,
+      signatureValid: false,
+      signerSubject: '',
+      signerIssuer: '',
+      error: 'Tampered e-Aadhaar PDF: invalid ByteRange signature span.',
+    };
+  }
+
+  const gapStr = latin.slice(b1 + l1, b2);
+  const hexMatch = /<([0-9a-fA-F\s]+)>/.exec(gapStr);
+  if (!hexMatch) {
+    return {
+      hasSignature: true,
+      signatureValid: false,
+      signerSubject: '',
+      signerIssuer: '',
+      error: 'Tampered e-Aadhaar PDF: missing PKCS#7 signature contents.',
+    };
+  }
+
+  try {
+    const rawHex = hexMatch[1].replace(/\s+/g, '');
+    const rawSigBuf = Buffer.from(rawHex, 'hex');
+    const derBuf = sliceExactDerSequence(rawSigBuf);
+    const asn1 = forge.asn1.fromDer(forge.util.createBuffer(derBuf.toString('binary')));
+    const p7 = forge.pkcs7.messageFromAsn1(asn1) as unknown as {
+      certificates?: forge.pki.Certificate[];
+      rawCapture?: {
+        digestAlgorithm?: string;
+        authenticatedAttributes?: forge.asn1.Asn1[];
+        signature?: string;
+      };
+    };
+
+    const certs = p7.certificates || [];
+    const cap = p7.rawCapture;
+    if (certs.length === 0 || !cap?.signature) {
+      return {
+        hasSignature: true,
+        signatureValid: false,
+        signerSubject: '',
+        signerIssuer: '',
+        error: 'Invalid e-Aadhaar PDF: signer certificate or signature missing.',
+      };
+    }
+
+    const digestOid = cap.digestAlgorithm ? forge.asn1.derToOid(cap.digestAlgorithm) : '2.16.840.1.101.3.4.2.1';
+    const hashAlg = HASH_OID_MAP[digestOid] || 'sha256';
+    const signedBytes = Buffer.concat([pdfBuf.subarray(b1, b1 + l1), pdfBuf.subarray(b2, b2 + l2)]);
+    const computedDigest = crypto.createHash(hashAlg).update(signedBytes).digest();
+
+    const attrs = cap.authenticatedAttributes || [];
+    let digestVerified = false;
+    let rsaVerified = false;
+
+    const signerCert = certs[certs.length - 1];
+    const certPem = forge.pki.certificateToPem(signerCert);
+    const x509 = new crypto.X509Certificate(certPem);
+    const sigBytes = Buffer.from(cap.signature, 'binary');
+
+    if (attrs.length > 0) {
+      let embeddedDigest: Buffer | null = null;
+      for (const attr of attrs) {
+        if (Array.isArray(attr.value) && attr.value.length >= 2) {
+          const oid = forge.asn1.derToOid(String(attr.value[0].value));
+          if (oid === '1.2.840.113549.1.9.4') {
+            const setNode = attr.value[1];
+            const octetNode = Array.isArray(setNode.value) ? setNode.value[0] : null;
+            if (octetNode && typeof octetNode.value === 'string') {
+              embeddedDigest = Buffer.from(octetNode.value, 'binary');
+            }
+          }
+        }
+      }
+      if (!embeddedDigest || embeddedDigest.length !== computedDigest.length || !crypto.timingSafeEqual(embeddedDigest, computedDigest)) {
+        return {
+          hasSignature: true,
+          signatureValid: false,
+          signerSubject: x509.subject,
+          signerIssuer: x509.issuer,
+          error: 'Tampered e-Aadhaar PDF detected: document bytes were altered after digital signing.',
+        };
+      }
+      digestVerified = true;
+
+      // Verify RSA signature over DER SET OF authenticatedAttributes (PKCS#7 / RFC 5652)
+      const setAsn1 = forge.asn1.create(forge.asn1.Class.UNIVERSAL, forge.asn1.Type.SET, true, attrs);
+      const setDer = Buffer.from(forge.asn1.toDer(setAsn1).getBytes(), 'binary');
+      const sigAlg = hashAlg === 'sha1' ? 'RSA-SHA1' : hashAlg === 'sha384' ? 'RSA-SHA384' : hashAlg === 'sha512' ? 'RSA-SHA512' : 'RSA-SHA256';
+      rsaVerified = crypto.createVerify(sigAlg).update(setDer).verify(x509.publicKey, sigBytes);
+    } else {
+      const sigAlg = hashAlg === 'sha1' ? 'RSA-SHA1' : hashAlg === 'sha384' ? 'RSA-SHA384' : hashAlg === 'sha512' ? 'RSA-SHA512' : 'RSA-SHA256';
+      digestVerified = true;
+      rsaVerified = crypto.createVerify(sigAlg).update(signedBytes).verify(x509.publicKey, sigBytes);
+    }
+
+    if (!digestVerified || !rsaVerified) {
+      return {
+        hasSignature: true,
+        signatureValid: false,
+        signerSubject: x509.subject,
+        signerIssuer: x509.issuer,
+        error: 'Tampered e-Aadhaar PDF detected: cryptographic PDF signature verification failed.',
+      };
+    }
+
+    // Reject arbitrary self-signed PDFs: must chain to loaded UIDAI certs or bear official UIDAI/DigiLocker/CCA signer identity
+    const uidaiCerts = loadUidaiCertificates();
+    const chainedToPinnedCert = uidaiCerts.some(c => {
+      try {
+        return x509.verify(c.publicKey);
+      } catch {
+        return false;
+      }
+    });
+    const identityBlob = `${x509.subject}\n${x509.issuer}`;
+    const hasTrustedIndianGovSigner =
+      /Unique Identification Authority|UIDAI|DigiLocker|National e-Governance|NeGD|\(n\)Code|eMudhra|CCA India/i.test(identityBlob);
+
+    if (!chainedToPinnedCert && !hasTrustedIndianGovSigner) {
+      return {
+        hasSignature: true,
+        signatureValid: false,
+        signerSubject: x509.subject,
+        signerIssuer: x509.issuer,
+        error: 'Untrusted e-Aadhaar PDF: digital signature was not issued by UIDAI / DigiLocker.',
+      };
+    }
+
+    return {
+      hasSignature: true,
+      signatureValid: true,
+      signerSubject: x509.subject,
+      signerIssuer: x509.issuer,
+    };
+  } catch {
+    return {
+      hasSignature: true,
+      signatureValid: false,
+      signerSubject: '',
+      signerIssuer: '',
+      error: 'Tampered or corrupted e-Aadhaar PDF digital signature.',
+    };
+  }
+}
+
+export function parseUidaiPdfText(rawText: string): {
+  name: string;
+  dob: string;
+  gender: string;
+  last4Digits: string;
+  pincode: string;
+  address: string;
+} {
+  const txt = (rawText || '').replace(/\s+/g, ' ').trim();
+  const dobMatch = /(?:DOB|Date of Birth|Birth Year|YOB)\s*[:/\-]?\s*(\d{2}[/-]\d{2}[/-]\d{4}|\d{4}-\d{2}-\d{2})/i.exec(txt);
+  const genderMatch = /\b(Male|Female|Transgender|MALE|FEMALE|TRANSGENDER)\b/.exec(txt);
+  const aadhaarMatch = /\b(?:\d{4}|X{4})\s+(?:\d{4}|X{4})\s+(\d{4})\b/i.exec(txt);
+  const pinMatch = /\b([1-9][0-9]{5})\b/.exec(txt);
+  const nameMatch = /(?:To\s+|Name\s*:\s*)([A-Za-z][A-Za-z.\s]{2,60}?)(?=\s+(?:S\/O|D\/O|W\/O|C\/O|DOB|MALE|FEMALE|Address))/i.exec(txt);
+
+  return {
+    name: nameMatch ? nameMatch[1].trim() : '',
+    dob: dobMatch ? dobMatch[1].trim() : '',
+    gender: genderMatch ? genderMatch[1].charAt(0).toUpperCase() : '',
+    last4Digits: aadhaarMatch ? aadhaarMatch[1] : '0000',
+    pincode: pinMatch ? pinMatch[1] : '',
+    address: txt.slice(0, 260),
+  };
 }

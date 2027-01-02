@@ -22,6 +22,8 @@ import {
   extractXmlFromUidaiZip,
   getDigiLockerConfig,
   parseAndVerifyAadhaarXml,
+  parseUidaiPdfText,
+  verifyPdfDigitalSignature,
 } from '../services/digilockerService.ts';
 import { escapeHtml } from '../services/integrations.ts';
 
@@ -351,6 +353,258 @@ verificationRouter.post('/offline-kyc', (req, res) => {
       post_office: parsed.postOffice,
       district: parsed.district,
       state: parsed.state,
+    },
+  });
+});
+
+// 0E. Zero-API (₹0) Official UIDAI e-Aadhaar PDF Verifier (PKCS#7 Digital Signature + Embedded Secure QR)
+verificationRouter.post('/eaadhaar-pdf', (req, res) => {
+  const hotelId = resolveHotelId(req);
+  const { pdf_base64, qr_payload, pdf_text, full_name } = req.body as {
+    pdf_base64?: string;
+    file_name?: string;
+    qr_payload?: string;
+    pdf_text?: string;
+    full_name?: string;
+  };
+
+  if (!pdf_base64 || !pdf_base64.trim()) {
+    res.status(400).json({ verified: false, error: 'Please select an e-Aadhaar PDF file.' });
+    return;
+  }
+
+  let pdfBuf: Buffer;
+  let pdfSig;
+  try {
+    const cleanB64 = pdf_base64.includes(',') ? pdf_base64.split(',').pop()! : pdf_base64;
+    pdfBuf = Buffer.from(cleanB64.trim(), 'base64');
+    pdfSig = verifyPdfDigitalSignature(pdfBuf);
+  } catch (err) {
+    res.status(400).json({
+      verified: false,
+      error: err instanceof Error ? err.message : 'Invalid e-Aadhaar PDF file.',
+    });
+    return;
+  }
+
+  if (pdfSig.hasSignature && !pdfSig.signatureValid) {
+    logKycAudit({
+      hotelId,
+      provider: 'none',
+      env: 'production',
+      idType: 'Aadhaar Card',
+      idNumber: '0000',
+      mode: 'eaadhaar_pdf',
+      status: 'rejected',
+      billable: false,
+      performedBy: req.user?.full_name,
+      errorReason: pdfSig.error || 'PDF signature tampered',
+    });
+    res.status(400).json({
+      verified: false,
+      cryptographicallyVerified: false,
+      error: pdfSig.error || 'Tampered or fake e-Aadhaar PDF detected.',
+    });
+    return;
+  }
+
+  // Primary path: Secure QR payload extracted from the unlocked e-Aadhaar PDF page
+  if (qr_payload && qr_payload.trim()) {
+    let parsedQr;
+    try {
+      parsedQr = parseAndVerifyAadhaarQr(qr_payload.trim());
+    } catch (err) {
+      res.status(400).json({
+        verified: false,
+        error: err instanceof Error ? err.message : 'Invalid Aadhaar Secure QR inside e-Aadhaar PDF.',
+      });
+      return;
+    }
+
+    if (parsedQr.format === 'secure_qr' && parsedQr.certificateConfigured && !parsedQr.cryptographicallyVerified) {
+      res.status(400).json({
+        verified: false,
+        cryptographicallyVerified: false,
+        error: 'Tampered e-Aadhaar PDF: embedded Secure QR RSA signature failed.',
+      });
+      return;
+    }
+
+    const cryptoTrusted = pdfSig.signatureValid || parsedQr.cryptographicallyVerified;
+    if (!cryptoTrusted) {
+      res.status(400).json({
+        verified: false,
+        cryptographicallyVerified: false,
+        error: 'Unverified e-Aadhaar PDF: missing UIDAI PKCS#7 digital signature or UIDAI public certificate verification.',
+      });
+      return;
+    }
+
+    if (full_name && full_name.trim() && parsedQr.name && !namesMatch(full_name, parsedQr.name)) {
+      res.status(400).json({
+        verified: false,
+        error: `Name mismatch: entered "${full_name.trim()}" does not match e-Aadhaar record "${parsedQr.name}".`,
+      });
+      return;
+    }
+
+    const ageResult = parseDobAndCalculateAge(parsedQr.dob);
+    if (!ageResult.valid || ageResult.age === undefined) {
+      res.status(400).json({ verified: false, error: ageResult.error || 'Could not determine Date of Birth from e-Aadhaar PDF.' });
+      return;
+    }
+
+    if (ageResult.age < 18) {
+      logKycAudit({
+        hotelId,
+        provider: 'none',
+        env: 'production',
+        idType: 'Aadhaar Card',
+        idNumber: parsedQr.last4Digits,
+        mode: 'eaadhaar_pdf',
+        status: 'age_revoked',
+        billable: false,
+        ageChecked: ageResult.age,
+        verifiedName: parsedQr.name,
+        performedBy: req.user?.full_name,
+        errorReason: 'Under 18 check-in revoked',
+      });
+      res.status(403).json({
+        verified: false,
+        ageRevoked: true,
+        age: ageResult.age,
+        error: `Age not enough to check-in (Guest is ${ageResult.age} years old — minimum 18 required). Check-in revoked.`,
+      });
+      return;
+    }
+
+    logKycAudit({
+      hotelId,
+      provider: 'none',
+      env: 'production',
+      idType: 'Aadhaar Card',
+      idNumber: parsedQr.last4Digits,
+      mode: 'eaadhaar_pdf',
+      status: 'verified',
+      billable: false,
+      ageChecked: ageResult.age,
+      verifiedName: parsedQr.name,
+      performedBy: req.user?.full_name,
+    });
+
+    res.json({
+      verified: true,
+      formatAndAgeValid: true,
+      cryptographicallyVerified: true,
+      verificationScope: 'UIDAI_EAADHAAR_PDF',
+      verificationLabel: pdfSig.signatureValid
+        ? 'Verified via e-Aadhaar PDF Digital Signature + Secure QR'
+        : 'Verified via e-Aadhaar PDF Secure QR (UIDAI RSA-SHA256)',
+      lockFields: true,
+      age: ageResult.age,
+      autofill: {
+        full_name: parsedQr.name,
+        dob: ageResult.isoDob,
+        gender: parsedQr.gender,
+        id_type: 'Aadhaar Card',
+        id_number: `XXXX-XXXX-${parsedQr.last4Digits}`,
+        address: parsedQr.fullAddress,
+        pincode: parsedQr.pincode,
+        post_office: parsedQr.postOffice,
+        district: parsedQr.district,
+        state: parsedQr.state,
+      },
+    });
+    return;
+  }
+
+  // Secondary path: Valid UIDAI PKCS#7 PDF signature verified, extract text fields if QR raster missed
+  if (!pdfSig.signatureValid) {
+    res.status(400).json({
+      verified: false,
+      cryptographicallyVerified: false,
+      error: 'Invalid or fake e-Aadhaar PDF: missing official UIDAI digital signature and readable Aadhaar Secure QR code.',
+    });
+    return;
+  }
+
+  const parsedText = parseUidaiPdfText(pdf_text || '');
+  if (!parsedText.dob) {
+    res.status(422).json({
+      verified: false,
+      error: 'e-Aadhaar PDF signature is valid, but DOB/QR could not be decoded. Please use "Scan Aadhaar QR (Camera)" or "Scan QR Image".',
+    });
+    return;
+  }
+
+  if (full_name && full_name.trim() && parsedText.name && !namesMatch(full_name, parsedText.name)) {
+    res.status(400).json({
+      verified: false,
+      error: `Name mismatch: entered "${full_name.trim()}" does not match e-Aadhaar PDF "${parsedText.name}".`,
+    });
+    return;
+  }
+
+  const ageCheck = parseDobAndCalculateAge(parsedText.dob);
+  if (!ageCheck.valid || ageCheck.age === undefined) {
+    res.status(400).json({ verified: false, error: ageCheck.error || 'Could not parse Date of Birth from e-Aadhaar PDF.' });
+    return;
+  }
+
+  if (ageCheck.age < 18) {
+    logKycAudit({
+      hotelId,
+      provider: 'none',
+      env: 'production',
+      idType: 'Aadhaar Card',
+      idNumber: parsedText.last4Digits,
+      mode: 'eaadhaar_pdf',
+      status: 'age_revoked',
+      billable: false,
+      ageChecked: ageCheck.age,
+      verifiedName: parsedText.name || full_name || '',
+      performedBy: req.user?.full_name,
+      errorReason: 'Under 18 check-in revoked',
+    });
+    res.status(403).json({
+      verified: false,
+      ageRevoked: true,
+      age: ageCheck.age,
+      error: `Age not enough to check-in (Guest is ${ageCheck.age} years old — minimum 18 required). Check-in revoked.`,
+    });
+    return;
+  }
+
+  logKycAudit({
+    hotelId,
+    provider: 'none',
+    env: 'production',
+    idType: 'Aadhaar Card',
+    idNumber: parsedText.last4Digits,
+    mode: 'eaadhaar_pdf',
+    status: 'verified',
+    billable: false,
+    ageChecked: ageCheck.age,
+    verifiedName: parsedText.name || full_name || '',
+    performedBy: req.user?.full_name,
+  });
+
+  res.json({
+    verified: true,
+    formatAndAgeValid: true,
+    cryptographicallyVerified: true,
+    verificationScope: 'UIDAI_EAADHAAR_PDF_SIGNED',
+    verificationLabel: 'Verified via e-Aadhaar PDF Digital Signature (PKCS#7)',
+    lockFields: true,
+    age: ageCheck.age,
+    autofill: {
+      full_name: parsedText.name || (full_name || '').trim(),
+      dob: ageCheck.isoDob,
+      gender: parsedText.gender,
+      id_type: 'Aadhaar Card',
+      id_number: `XXXX-XXXX-${parsedText.last4Digits}`,
+      address: parsedText.address,
+      pincode: parsedText.pincode,
     },
   });
 });

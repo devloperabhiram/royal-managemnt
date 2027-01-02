@@ -13,6 +13,7 @@ import {
   ExternalLink,
   Camera,
   QrCode,
+  FileCheck2,
 } from 'lucide-react';
 import { api } from '../api/client.ts';
 
@@ -134,6 +135,13 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
   const [offlineFileName, setOfflineFileName] = useState('');
   const [offlineShareCode, setOfflineShareCode] = useState('');
   const [offlineBusy, setOfflineBusy] = useState(false);
+
+  // e-Aadhaar PDF (.pdf + NAME4+YYYY password) state
+  const [pdfFileB64, setPdfFileB64] = useState('');
+  const [pdfBytes, setPdfBytes] = useState<Uint8Array | null>(null);
+  const [pdfFileName, setPdfFileName] = useState('');
+  const [pdfPassword, setPdfPassword] = useState('');
+  const [pdfBusy, setPdfBusy] = useState(false);
 
   // Pincode lookup state
   const [pinLoading, setPinLoading] = useState(false);
@@ -510,6 +518,155 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
     }
   };
 
+  const handlePdfSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setVerifyError('');
+    setVerifyNotice('');
+    if (file.size > 3 * 1024 * 1024) {
+      setVerifyError('Selected e-Aadhaar PDF exceeds 3 MB limit.');
+      return;
+    }
+    setPdfFileName(file.name);
+    const bufReader = new FileReader();
+    bufReader.onload = () => {
+      if (bufReader.result instanceof ArrayBuffer) {
+        setPdfBytes(new Uint8Array(bufReader.result));
+      }
+    };
+    bufReader.readAsArrayBuffer(file);
+
+    const b64Reader = new FileReader();
+    b64Reader.onload = () => {
+      if (typeof b64Reader.result === 'string') {
+        setPdfFileB64(b64Reader.result);
+      }
+    };
+    b64Reader.readAsDataURL(file);
+  };
+
+  const handleVerifyEaadhaarPdf = async () => {
+    if (!pdfBytes || !pdfFileB64) return;
+    setPdfBusy(true);
+    setVerifyError('');
+    setVerifyNotice('');
+    try {
+      const pdfjsLib = await import('pdfjs-dist');
+      const workerMod = await import('pdfjs-dist/build/pdf.worker.min.mjs?url');
+      pdfjsLib.GlobalWorkerOptions.workerSrc = workerMod.default;
+
+      const yearMatch = /\b(19\d{2}|20\d{2})\b/.exec(value.dob || '');
+      const year = yearMatch ? yearMatch[1] : '';
+      const alphaName = (value.fullName || '').replace(/[^A-Za-z]/g, '').slice(0, 4).toUpperCase();
+      const nonSpaceName = (value.fullName || '').replace(/\s+/g, '').slice(0, 4).toUpperCase();
+      const candidates = Array.from(
+        new Set(
+          [
+            pdfPassword.trim(),
+            year && alphaName.length >= 1 ? `${alphaName}${year}` : '',
+            year && nonSpaceName.length >= 1 ? `${nonSpaceName}${year}` : '',
+            '',
+          ].filter((v, i, arr) => v !== undefined && arr.indexOf(v) === i)
+        )
+      );
+
+      let pdfDoc: Awaited<ReturnType<typeof pdfjsLib.getDocument>['promise']> | null = null;
+      let needsPassword = false;
+      for (const candidatePwd of candidates) {
+        try {
+          const loadingTask = pdfjsLib.getDocument({
+            data: pdfBytes.slice(),
+            password: candidatePwd || undefined,
+          });
+          pdfDoc = await loadingTask.promise;
+          break;
+        } catch (pdfErr) {
+          const errName = (pdfErr as { name?: string })?.name || '';
+          if (errName === 'PasswordException') {
+            needsPassword = true;
+            continue;
+          }
+          throw pdfErr;
+        }
+      }
+
+      if (!pdfDoc) {
+        setVerifyError(
+          needsPassword
+            ? 'Password required: enter first 4 CAPITAL letters of guest name + Birth Year (e.g. RAVI1995) in the e-Aadhaar Password box and click Verify.'
+            : 'Unable to open e-Aadhaar PDF.'
+        );
+        return;
+      }
+
+      let qrPayload = '';
+      let pdfText = '';
+      try {
+        const page = await pdfDoc.getPage(1);
+        const textContent = await page.getTextContent();
+        pdfText = textContent.items
+          .map(it => ('str' in it ? String(it.str) : ''))
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        const vp = page.getViewport({ scale: 2.6 });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(vp.width);
+        canvas.height = Math.round(vp.height);
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
+          await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
+          const scanRegion = (sx: number, sy: number, sw: number, sh: number): string => {
+            const img = ctx.getImageData(sx, sy, sw, sh);
+            const hit = jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
+            return hit?.data || '';
+          };
+          const w = canvas.width;
+          const h = canvas.height;
+          qrPayload =
+            scanRegion(0, 0, w, h) ||
+            scanRegion(Math.floor(w * 0.45), Math.floor(h * 0.35), Math.ceil(w * 0.55), Math.ceil(h * 0.65)) ||
+            scanRegion(0, Math.floor(h * 0.45), w, Math.ceil(h * 0.55));
+        }
+      } finally {
+        await pdfDoc.cleanup().catch(() => {});
+      }
+
+      const res = await fetch('/api/verify/eaadhaar-pdf', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          pdf_base64: pdfFileB64,
+          file_name: pdfFileName,
+          qr_payload: qrPayload,
+          pdf_text: pdfText,
+          full_name: value.fullName,
+        }),
+      });
+      const data = (await res.json()) as VerifyResponse;
+      if (data.ageRevoked) {
+        applyAgeRevoke(data.error || 'Age not enough to check-in. Check-in revoked.', data.age);
+        return;
+      }
+      if (!res.ok || !data.verified) {
+        setVerifyError(data.error || 'Invalid or unverified e-Aadhaar PDF.');
+        return;
+      }
+      applySuccessResponse(data, 'e-Aadhaar PDF Verified & Locked');
+      setPdfFileB64('');
+      setPdfBytes(null);
+      setPdfFileName('');
+      setPdfPassword('');
+    } catch (err) {
+      setVerifyError(err instanceof Error ? err.message : 'Failed to verify e-Aadhaar PDF.');
+    } finally {
+      setPdfBusy(false);
+    }
+  };
+
   const handleManualVerify = useCallback(async () => {
     setVerifying(true);
     setVerifyError('');
@@ -660,6 +817,10 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
     setOfflineFileB64('');
     setOfflineFileName('');
     setOfflineShareCode('');
+    setPdfFileB64('');
+    setPdfBytes(null);
+    setPdfFileName('');
+    setPdfPassword('');
     onChange(createEmptyVerificationState(allowNameInput ? '' : value.fullName));
   };
 
@@ -965,6 +1126,43 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
               onClick={() => void handleVerifyOfflineKyc()}
             >
               {offlineBusy ? 'Verifying...' : 'Verify e-KYC & Auto-Fill'}
+            </button>
+          </div>
+
+          {/* Zero-API Official e-Aadhaar PDF (NAME4+YYYY Password + PKCS#7 / QR Signature Check) */}
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: 8,
+              alignItems: 'center',
+              padding: 10,
+              borderRadius: 8,
+              border: '1px dashed var(--border-subtle)',
+              background: 'rgba(255,255,255,0.02)',
+            }}
+          >
+            <label className="btn btn-outline btn-sm" style={{ cursor: 'pointer', marginBottom: 0 }}>
+              <FileCheck2 size={13} /> {pdfFileName ? `PDF: ${pdfFileName}` : 'Upload e-Aadhaar (.pdf)'}
+              <input type="file" accept="application/pdf,.pdf" style={{ display: 'none' }} onChange={handlePdfSelect} />
+            </label>
+            <input
+              type="password"
+              className="form-input"
+              style={{ flex: '1 1 180px', fontSize: '0.8rem' }}
+              maxLength={16}
+              value={pdfPassword}
+              onChange={e => setPdfPassword(e.target.value)}
+              placeholder="PDF Password (NAME4+YYYY)"
+              title="First 4 CAPITAL letters of Name + Year of Birth (YYYY), e.g. ABHI1998"
+            />
+            <button
+              type="button"
+              className="btn btn-gold btn-sm"
+              disabled={pdfBusy || !pdfFileB64}
+              onClick={() => void handleVerifyEaadhaarPdf()}
+            >
+              {pdfBusy ? 'Checking PDF...' : 'Verify e-Aadhaar PDF'}
             </button>
           </div>
         </div>
