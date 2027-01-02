@@ -3,7 +3,7 @@ import { X } from 'lucide-react';
 import { api, formatINR } from '../api/client.ts';
 import { useToast } from '../context/ToastContext.tsx';
 import type { Room } from '../types/pms.ts';
-import { GuestVerificationPanel, createEmptyVerificationState, type GuestVerificationState } from './GuestVerificationPanel.tsx';
+import { GuestVerificationPanel, CheckInAadhaarGate, createEmptyVerificationState, type CheckInStep, type GuestVerificationState } from './GuestVerificationPanel.tsx';
 
 export type QuickModalType =
   | null
@@ -50,6 +50,7 @@ export function QuickModals({ activeModal, rooms, businessDate, onClose, onSucce
   const availRooms = rooms.filter(r => r.status === 'available');
   const occupiedRooms = rooms.filter(r => r.status === 'occupied');
   const [wkVerify, setWkVerify] = useState<GuestVerificationState>(() => createEmptyVerificationState());
+  const [wkStep, setWkStep] = useState<CheckInStep>('ask');
   const [wkPhone, setWkPhone] = useState('');
   const [wkRoom, setWkRoom] = useState('');
   const [wkNights, setWkNights] = useState('1');
@@ -86,6 +87,13 @@ export function QuickModals({ activeModal, rooms, businessDate, onClose, onSucce
     setResIn(businessDate);
     setResOut(addOneDay(businessDate));
   }, [businessDate]);
+
+  useEffect(() => {
+    if (activeModal === 'walkin-checkin') {
+      setWkStep('ask');
+      setWkVerify(createEmptyVerificationState());
+    }
+  }, [activeModal]);
 
   useEffect(() => {
     if (activeModal === 'new-reservation' && roomCategories.length > 0 && !resCat) {
@@ -352,58 +360,60 @@ export function QuickModals({ activeModal, rooms, businessDate, onClose, onSucce
             <h3 className="modal-title">Walk-In Guest Immediate Check-In</h3>
             <button className="modal-close-btn" onClick={onClose}><X size={16} /></button>
           </div>
-          <form onSubmit={submitWalkin}>
-            <div className="modal-body" style={{ display: 'grid', gap: 14 }}>
-              <GuestVerificationPanel value={wkVerify} onChange={setWkVerify} allowNameInput={true} />
+          <CheckInAadhaarGate step={wkStep} onStepChange={setWkStep} onCancel={onClose}>
+            <form onSubmit={submitWalkin}>
+              <div className="modal-body" style={{ display: 'grid', gap: 14 }}>
+                <GuestVerificationPanel value={wkVerify} onChange={setWkVerify} allowNameInput={true} />
 
-              <div className="modal-grid-2">
-                <div className="form-group">
-                  <label className="form-label">Contact Mobile *</label>
-                  <input className="form-input" required value={wkPhone} onChange={e => setWkPhone(e.target.value)} placeholder="+91 98000 00000" />
-                </div>
-                <div className="form-group">
-                  <label className="form-label">Assign Clean Room *</label>
-                  <select
-                    className="form-select"
-                    required
-                    value={wkRoom}
-                    onChange={e => {
-                      const num = e.target.value;
-                      setWkRoom(num);
-                      const rm = availRooms.find(r => r.number === num);
-                      if (rm) setWkPaid(String(rm.tariff * Number(wkNights || 1)));
-                    }}
-                  >
-                    {availRooms.length === 0 ? <option value="">No clean rooms available</option> : availRooms.map(r => (
-                      <option key={r.number} value={r.number}>Room {r.number} - {r.type} ({formatINR(r.tariff)}/nt)</option>
-                    ))}
-                  </select>
-                </div>
-                <div className="form-group">
-                  <label className="form-label">Nights</label>
-                  <input type="number" className="form-input" min={1} max={30} value={wkNights} onChange={e => setWkNights(e.target.value)} />
-                </div>
-                <div className="form-group">
-                  <label className="form-label">Payment Mode</label>
-                  <select className="form-select" value={wkMode} onChange={e => setWkMode(e.target.value)}>
-                    <option value="UPI">UPI / QR</option>
-                    <option value="Credit Card">Credit / Debit Card</option>
-                    <option value="Cash">Cash</option>
-                  </select>
-                </div>
-                <div className="form-group col-span-2">
-                  <label className="form-label">Amount Collected (₹) *</label>
-                  <input type="number" className="form-input" required min={0} value={wkPaid} onChange={e => setWkPaid(e.target.value)} />
+                <div className="modal-grid-2">
+                  <div className="form-group">
+                    <label className="form-label">Contact Mobile *</label>
+                    <input className="form-input" required value={wkPhone} onChange={e => setWkPhone(e.target.value)} placeholder="+91 98000 00000" />
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">Assign Clean Room *</label>
+                    <select
+                      className="form-select"
+                      required
+                      value={wkRoom}
+                      onChange={e => {
+                        const num = e.target.value;
+                        setWkRoom(num);
+                        const rm = availRooms.find(r => r.number === num);
+                        if (rm) setWkPaid(String(rm.tariff * Number(wkNights || 1)));
+                      }}
+                    >
+                      {availRooms.length === 0 ? <option value="">No clean rooms available</option> : availRooms.map(r => (
+                        <option key={r.number} value={r.number}>Room {r.number} - {r.type} ({formatINR(r.tariff)}/nt)</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">Nights</label>
+                    <input type="number" className="form-input" min={1} max={30} value={wkNights} onChange={e => setWkNights(e.target.value)} />
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">Payment Mode</label>
+                    <select className="form-select" value={wkMode} onChange={e => setWkMode(e.target.value)}>
+                      <option value="UPI">UPI / QR</option>
+                      <option value="Credit Card">Credit / Debit Card</option>
+                      <option value="Cash">Cash</option>
+                    </select>
+                  </div>
+                  <div className="form-group col-span-2">
+                    <label className="form-label">Amount Collected (₹) *</label>
+                    <input type="number" className="form-input" required min={0} value={wkPaid} onChange={e => setWkPaid(e.target.value)} />
+                  </div>
                 </div>
               </div>
-            </div>
-            <div className="modal-footer">
-              <button type="button" className="btn btn-outline" onClick={onClose}>Cancel</button>
-              <button type="submit" className="btn btn-gold" disabled={busy || availRooms.length === 0 || wkVerify.ageRevoked}>
-                {wkVerify.ageRevoked ? 'Revoked (Under 18)' : busy ? 'Checking In...' : 'Complete Check-In & Handover Key'}
-              </button>
-            </div>
-          </form>
+              <div className="modal-footer">
+                <button type="button" className="btn btn-outline" onClick={onClose}>Cancel</button>
+                <button type="submit" className="btn btn-gold" disabled={busy || availRooms.length === 0 || wkVerify.ageRevoked}>
+                  {wkVerify.ageRevoked ? 'Revoked (Under 18)' : busy ? 'Checking In...' : 'Complete Check-In & Handover Key'}
+                </button>
+              </div>
+            </form>
+          </CheckInAadhaarGate>
         </div>
       )}
 

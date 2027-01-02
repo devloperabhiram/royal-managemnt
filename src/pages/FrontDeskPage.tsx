@@ -4,7 +4,7 @@ import { api, formatINR } from '../api/client.ts';
 import { useToast } from '../context/ToastContext.tsx';
 import type { Reservation, Room } from '../types/pms.ts';
 import type { QuickModalType } from '../components/QuickModals.tsx';
-import { GuestVerificationPanel, createEmptyVerificationState, type GuestVerificationState } from '../components/GuestVerificationPanel.tsx';
+import { GuestVerificationPanel, CheckInAadhaarGate, createEmptyVerificationState, type CheckInStep, type GuestVerificationState } from '../components/GuestVerificationPanel.tsx';
 
 interface Props {
   onOpenModal: (m: QuickModalType) => void;
@@ -27,6 +27,7 @@ export function FrontDeskPage({ onOpenModal, onOpenFolio }: Props) {
   // Check-in ID capture & verification modal
   const [checkinRes, setCheckinRes] = useState<Reservation | null>(null);
   const [checkinVerify, setCheckinVerify] = useState<GuestVerificationState>(() => createEmptyVerificationState());
+  const [checkinStep, setCheckinStep] = useState<CheckInStep>('ask');
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -188,6 +189,7 @@ export function FrontDeskPage({ onOpenModal, onOpenFolio }: Props) {
                             onClick={() => {
                               setCheckinRes(r);
                               setCheckinVerify(createEmptyVerificationState(r.guest_name));
+                              setCheckinStep('ask');
                             }}
                           >
                             Check In
@@ -227,20 +229,22 @@ export function FrontDeskPage({ onOpenModal, onOpenFolio }: Props) {
               <h3 className="modal-title">Check-In Guest • Room {checkinRes.room_number}</h3>
               <button className="modal-close-btn" onClick={() => setCheckinRes(null)}>✕</button>
             </div>
-            <form onSubmit={handleCheckInSubmit}>
-              <div className="modal-body" style={{ display: 'grid', gap: 12 }}>
-                <p style={{ marginBottom: 4, fontSize: '0.85rem' }}>
-                  Checking in <strong>{checkinRes.guest_name}</strong> ({checkinRes.id}) for {checkinRes.nights} night(s).
-                </p>
-                <GuestVerificationPanel value={checkinVerify} onChange={setCheckinVerify} allowNameInput={true} />
-              </div>
-              <div className="modal-footer">
-                <button type="button" className="btn btn-outline" onClick={() => setCheckinRes(null)}>Cancel</button>
-                <button type="submit" className="btn btn-gold" disabled={checkinVerify.ageRevoked}>
-                  {checkinVerify.ageRevoked ? 'Revoked (Under 18)' : 'Verify ID & Issue Keycard'}
-                </button>
-              </div>
-            </form>
+            <CheckInAadhaarGate step={checkinStep} onStepChange={setCheckinStep} onCancel={() => setCheckinRes(null)}>
+              <form onSubmit={handleCheckInSubmit}>
+                <div className="modal-body" style={{ display: 'grid', gap: 12 }}>
+                  <p style={{ marginBottom: 4, fontSize: '0.85rem' }}>
+                    Checking in <strong>{checkinRes.guest_name}</strong> ({checkinRes.id}) for {checkinRes.nights} night(s).
+                  </p>
+                  <GuestVerificationPanel value={checkinVerify} onChange={setCheckinVerify} allowNameInput={true} />
+                </div>
+                <div className="modal-footer">
+                  <button type="button" className="btn btn-outline" onClick={() => setCheckinRes(null)}>Cancel</button>
+                  <button type="submit" className="btn btn-gold" disabled={checkinVerify.ageRevoked}>
+                    {checkinVerify.ageRevoked ? 'Revoked (Under 18)' : 'Verify ID & Issue Keycard'}
+                  </button>
+                </div>
+              </form>
+            </CheckInAadhaarGate>
           </div>
         </div>
       )}
