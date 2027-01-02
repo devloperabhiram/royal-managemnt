@@ -26,6 +26,7 @@ export function setActiveHotelId(hotelId: string) {
 export async function api<T>(url: string, options: RequestInit = {}): Promise<T> {
   const activeHotel = getActiveHotelId();
   const res = await fetch(url, {
+    cache: 'no-store',
     credentials: 'include',
     headers: {
       'Content-Type': 'application/json',

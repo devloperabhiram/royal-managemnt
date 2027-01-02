@@ -118,10 +118,11 @@ export function TeamPage() {
     if (!deleteTarget) return;
     setDeleteBusy(true);
     try {
-      await api(`/api/saas/team/${deleteTarget.id}`, { method: 'DELETE' });
+      await api(`/api/saas/team/${deleteTarget.id}?email=${encodeURIComponent(deleteTarget.email)}`, { method: 'DELETE' });
+      setMembers(prev => prev.filter(m => m.id !== deleteTarget.id && m.email.toLowerCase() !== deleteTarget.email.toLowerCase()));
       showToast(`Deleted ${deleteTarget.email}`, 'success');
       setDeleteTarget(null);
-      loadTeam();
+      await loadTeam();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Delete failed', 'danger');
     } finally {

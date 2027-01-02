@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { db, logAudit } from '../db/client.ts';
+import { deleteHotelSafely, deleteUserByEmailSafely, deleteUserSafely } from '../db/cleanup.ts';
 import { hashPassword, makeInitials, provisionCleanRoomsForHotel } from '../db/seed.ts';
 import { requireAuth, requirePlatformAccess, requirePlatformAccessAny, requireRoles, invalidateAuthUserCache, type UserRole } from '../middleware/auth.ts';
 import { invalidateSubscriptionCache } from '../services/subscriptionGuard.ts';
@@ -50,7 +51,7 @@ const ROLE_LABELS: Record<UserRole, string> = {
 
 // --- SUPER ADMIN: HOTELS & OWNERS MANAGEMENT ---
 saasRouter.get('/superadmin/overview', requirePlatformAccess('sa-dashboard', 'view'), async (_req, res) => {
-  await hydrateAllSaasRecordsFromFirestore();
+  await hydrateAllSaasRecordsFromFirestore(true);
   const hotels = db
     .prepare(
       `WITH page_hotels AS (
@@ -111,6 +112,10 @@ saasRouter.post('/superadmin/hotels', requirePlatformAccess('sa-properties', 'cr
     if (confirmRaw !== undefined && rawPass !== confirmRaw) {
       res.status(400).json({ error: 'Initial password and confirm initial password do not match.' });
       return;
+    }
+
+    if (process.env.VERCEL === '1') {
+      await hydrateAllSaasRecordsFromFirestore(true);
     }
 
     const existingUser = db.prepare('SELECT id FROM users WHERE lower(email) = ?').get(cleanEmail);
@@ -283,46 +288,38 @@ saasRouter.patch('/superadmin/hotels/:id', requirePlatformAccess('sa-properties'
   }
 });
 
-function deleteUserSafely(userId: number) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    db.prepare('UPDATE branches SET manager_user_id = NULL WHERE manager_user_id = ?').run(userId);
-    db.prepare('UPDATE transactions SET shift_id = NULL WHERE shift_id IN (SELECT id FROM shifts WHERE user_id = ?)').run(userId);
-    db.prepare('DELETE FROM shifts WHERE user_id = ?').run(userId);
-    db.prepare('DELETE FROM user_login_history WHERE user_id = ?').run(userId);
-    db.prepare('DELETE FROM user_module_permissions WHERE user_id = ?').run(userId);
-    db.prepare('DELETE FROM platform_user_permissions WHERE user_id = ?').run(userId);
-    db.prepare('DELETE FROM pending_email_changes WHERE user_id = ?').run(userId);
-    db.prepare('DELETE FROM users WHERE id = ?').run(userId);
-    db.exec('COMMIT');
-  } catch (err) {
-    try { db.exec('ROLLBACK'); } catch {}
-    throw err;
+async function findUserForMutation(idParam: string | number, emailHint?: string, hotelIdScope?: string | null) {
+  const cleanHint = (emailHint || '').trim().toLowerCase();
+  const numId = Number(idParam);
+  const queryRow = () => {
+    if (cleanHint) {
+      return hotelIdScope
+        ? db.prepare('SELECT u.*, h.hotel_name FROM users u LEFT JOIN hotels h ON h.id = u.hotel_id WHERE lower(u.email) = lower(?) AND u.hotel_id = ?').get(cleanHint, hotelIdScope)
+        : db.prepare('SELECT u.*, h.hotel_name FROM users u LEFT JOIN hotels h ON h.id = u.hotel_id WHERE lower(u.email) = lower(?)').get(cleanHint);
+    }
+    return hotelIdScope
+      ? db.prepare('SELECT u.*, h.hotel_name FROM users u LEFT JOIN hotels h ON h.id = u.hotel_id WHERE u.id = ? AND u.hotel_id = ?').get(numId, hotelIdScope)
+      : db.prepare('SELECT u.*, h.hotel_name FROM users u LEFT JOIN hotels h ON h.id = u.hotel_id WHERE u.id = ?').get(numId);
+  };
+  let found = queryRow();
+  if (!found && isFirebaseAdminConfigured()) {
+    await hydrateAllSaasRecordsFromFirestore(true);
+    found = queryRow();
   }
-}
-
-function deleteHotelSafely(hotelId: string) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    db.prepare('DELETE FROM folio_items WHERE folio_id IN (SELECT id FROM folios WHERE hotel_id = ?)').run(hotelId);
-    db.prepare('DELETE FROM transactions WHERE hotel_id = ?').run(hotelId);
-    db.prepare('DELETE FROM folios WHERE hotel_id = ?').run(hotelId);
-    db.prepare('DELETE FROM reservations WHERE hotel_id = ?').run(hotelId);
-    db.prepare('DELETE FROM shifts WHERE hotel_id = ?').run(hotelId);
-    db.prepare('DELETE FROM rooms WHERE hotel_id = ?').run(hotelId);
-    db.prepare('DELETE FROM guests WHERE hotel_id = ?').run(hotelId);
-    db.prepare('DELETE FROM branches WHERE hotel_id = ?').run(hotelId);
-    db.prepare('DELETE FROM user_login_history WHERE hotel_id = ?').run(hotelId);
-    db.prepare('DELETE FROM user_module_permissions WHERE hotel_id = ?').run(hotelId);
-    db.prepare('DELETE FROM platform_user_permissions WHERE user_id IN (SELECT id FROM users WHERE hotel_id = ?)').run(hotelId);
-    db.prepare('DELETE FROM pending_email_changes WHERE user_id IN (SELECT id FROM users WHERE hotel_id = ?)').run(hotelId);
-    db.prepare('DELETE FROM users WHERE hotel_id = ?').run(hotelId);
-    db.prepare('DELETE FROM hotels WHERE id = ?').run(hotelId);
-    db.exec('COMMIT');
-  } catch (err) {
-    try { db.exec('ROLLBACK'); } catch {}
-    throw err;
-  }
+  return found as
+    | {
+        id: number;
+        firebase_uid: string | null;
+        email: string;
+        full_name: string;
+        role: UserRole;
+        role_label: string;
+        hotel_id: string | null;
+        hotel_name: string | null;
+        status: string;
+        email_verified: number;
+      }
+    | undefined;
 }
 
 saasRouter.delete('/superadmin/hotels/:id', requirePlatformAccess('sa-properties', 'delete'), async (req, res) => {
@@ -334,6 +331,7 @@ saasRouter.delete('/superadmin/hotels/:id', requirePlatformAccess('sa-properties
     }>;
     for (const u of hotelUsers) {
       await removeFirebaseAccount(u.firebase_uid, u.email);
+      invalidateAuthUserCache(undefined, id, u.email);
     }
     await removeHotelFromFirebase(id);
     deleteHotelSafely(id);
@@ -389,6 +387,9 @@ saasRouter.post('/superadmin/users', requirePlatformAccessAny(['sa-owners', 'sa-
     if (userRole === 'owner' && !hotel_id) {
       res.status(400).json({ error: 'Please select a Hotel Property to assign to this Owner account.' });
       return;
+    }
+    if (process.env.VERCEL === '1') {
+      await hydrateAllSaasRecordsFromFirestore(true);
     }
     if (db.prepare('SELECT id FROM users WHERE lower(email) = ?').get(cleanEmail)) {
       res.status(409).json({ error: 'User with this email already exists.' });
@@ -490,15 +491,14 @@ saasRouter.post('/superadmin/users', requirePlatformAccessAny(['sa-owners', 'sa-
 
 saasRouter.patch('/superadmin/users/:id', requirePlatformAccessAny(['sa-owners', 'sa-admins'], 'edit'), async (req, res) => {
   try {
-    const id = Number(req.params.id);
-    const existing = db
-      .prepare('SELECT u.*, h.hotel_name FROM users u LEFT JOIN hotels h ON h.id = u.hotel_id WHERE u.id = ?')
-      .get(id) as { id: number; firebase_uid: string | null; email: string; full_name: string; role: UserRole; role_label: string; hotel_id: string | null; hotel_name: string | null; status: string; email_verified: number } | undefined;
+    const emailHint = typeof req.query.email === 'string' ? req.query.email : (req.body as Record<string, string>)?.email;
+    const existing = await findUserForMutation(req.params.id, emailHint);
 
     if (!existing) {
       res.status(404).json({ error: 'User not found' });
       return;
     }
+    const id = existing.id;
 
     const { full_name, role, status, email_verified, password, confirm_password, hotel_id } = req.body as {
       full_name?: string;
@@ -573,7 +573,7 @@ saasRouter.patch('/superadmin/users/:id', requirePlatformAccessAny(['sa-owners',
       emailVerified: Boolean(nextVerified),
     });
 
-    invalidateAuthUserCache(id);
+    invalidateAuthUserCache(id, undefined, existing.email);
     logAudit(nextHotelId, 'superadmin', 'update_user', `Account Updated: ${existing.email}`, `Role: ${nextRole}, Status: ${nextStatus}`, req.user!.full_name, req.user!.role_label);
 
     const updated = db
@@ -588,16 +588,25 @@ saasRouter.patch('/superadmin/users/:id', requirePlatformAccessAny(['sa-owners',
 
 saasRouter.delete('/superadmin/users/:id', requirePlatformAccessAny(['sa-owners', 'sa-admins'], 'delete'), async (req, res) => {
   try {
-    const id = Number(req.params.id);
-    if (id === req.user!.id) {
+    const emailHint = String(req.query.email || (req.body as Record<string, string> | undefined)?.email || '').trim().toLowerCase();
+    if (emailHint && emailHint === req.user!.email.toLowerCase()) {
       res.status(400).json({ error: 'Cannot delete your own active session account.' });
       return;
     }
-    const existing = db.prepare('SELECT firebase_uid, email, role, hotel_id FROM users WHERE id = ?').get(id) as
-      | { firebase_uid: string | null; email: string; role: UserRole; hotel_id: string | null }
-      | undefined;
+    const existing = await findUserForMutation(req.params.id, emailHint);
     if (!existing) {
+      if (emailHint) {
+        await removeFirebaseAccount(null, emailHint);
+        deleteUserByEmailSafely(emailHint);
+        invalidateAuthUserCache(undefined, undefined, emailHint);
+        res.json({ ok: true });
+        return;
+      }
       res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    if (existing.id === req.user!.id || existing.email.toLowerCase() === req.user!.email.toLowerCase()) {
+      res.status(400).json({ error: 'Cannot delete your own active session account.' });
       return;
     }
     if (existing.role === 'super_admin' && req.user!.role !== 'super_admin') {
@@ -605,8 +614,9 @@ saasRouter.delete('/superadmin/users/:id', requirePlatformAccessAny(['sa-owners'
       return;
     }
     await removeFirebaseAccount(existing.firebase_uid, existing.email);
-    deleteUserSafely(id);
-    invalidateAuthUserCache(id);
+    deleteUserSafely(existing.id);
+    deleteUserByEmailSafely(existing.email);
+    invalidateAuthUserCache(existing.id, undefined, existing.email);
     logAudit(existing.hotel_id, 'superadmin', 'delete_user', `Account Deleted: ${existing.email}`, `Role: ${existing.role}`, req.user!.full_name, req.user!.role_label);
     res.json({ ok: true });
   } catch (err) {
@@ -644,7 +654,10 @@ const ALLOWED_SUB_ROLES: Record<string, UserRole[]> = {
   manager: ['front_desk', 'housekeeping', 'pos', 'accounts', 'cleaner', 'staff'],
 };
 
-saasRouter.get('/team', requireRoles('owner', 'gm', 'manager'), (req, res) => {
+saasRouter.get('/team', requireRoles('owner', 'gm', 'manager'), async (req, res) => {
+  if (process.env.VERCEL === '1') {
+    await hydrateAllSaasRecordsFromFirestore(true);
+  }
   const hotelId = req.user!.hotel_id;
   const members = db
     .prepare(
@@ -680,6 +693,9 @@ saasRouter.post('/team', requireRoles('owner', 'gm', 'manager'), async (req, res
     if (confirm_password !== undefined && password !== confirm_password) {
       res.status(400).json({ error: 'Initial password and confirm initial password do not match.' });
       return;
+    }
+    if (process.env.VERCEL === '1') {
+      await hydrateAllSaasRecordsFromFirestore(true);
     }
     if (db.prepare('SELECT id FROM users WHERE lower(email) = ?').get(cleanEmail)) {
       res.status(409).json({ error: 'An account with this email already exists.' });
@@ -739,15 +755,14 @@ saasRouter.post('/team', requireRoles('owner', 'gm', 'manager'), async (req, res
 saasRouter.patch('/team/:id', requireRoles('owner', 'gm', 'manager'), async (req, res) => {
   try {
     const hotelId = req.user!.hotel_id;
-    const id = Number(req.params.id);
-    const target = db.prepare('SELECT * FROM users WHERE id = ? AND hotel_id = ?').get(id, hotelId) as
-      | { id: number; firebase_uid: string | null; email: string; full_name: string; role: UserRole; status: string }
-      | undefined;
+    const emailHint = typeof req.query.email === 'string' ? req.query.email : (req.body as Record<string, string>)?.email;
+    const target = await findUserForMutation(req.params.id, emailHint, hotelId);
 
     if (!target) {
       res.status(404).json({ error: 'Team member not found in your property' });
       return;
     }
+    const id = target.id;
     const allowed = ALLOWED_SUB_ROLES[req.user!.role] || [];
     if (!allowed.includes(target.role)) {
       res.status(403).json({ error: 'Cannot modify a higher or equal authority role.' });
@@ -805,7 +820,7 @@ saasRouter.patch('/team/:id', requireRoles('owner', 'gm', 'manager'), async (req
       status: nextStatus,
     });
 
-    invalidateAuthUserCache(id);
+    invalidateAuthUserCache(id, undefined, target.email);
     res.json({ ok: true });
   } catch (err) {
     console.error('Team update error:', err instanceof Error ? err.message : 'error');
@@ -816,16 +831,25 @@ saasRouter.patch('/team/:id', requireRoles('owner', 'gm', 'manager'), async (req
 saasRouter.delete('/team/:id', requireRoles('owner', 'gm', 'manager'), async (req, res) => {
   try {
     const hotelId = req.user!.hotel_id;
-    const id = Number(req.params.id);
-    if (id === req.user!.id) {
+    const emailHint = String(req.query.email || (req.body as Record<string, string> | undefined)?.email || '').trim().toLowerCase();
+    if (emailHint && emailHint === req.user!.email.toLowerCase()) {
       res.status(400).json({ error: 'Cannot delete your own account.' });
       return;
     }
-    const target = db.prepare('SELECT id, firebase_uid, email, role FROM users WHERE id = ? AND hotel_id = ?').get(id, hotelId) as
-      | { id: number; firebase_uid: string | null; email: string; role: UserRole }
-      | undefined;
+    const target = await findUserForMutation(req.params.id, emailHint, hotelId);
     if (!target) {
+      if (emailHint) {
+        await removeFirebaseAccount(null, emailHint);
+        deleteUserByEmailSafely(emailHint);
+        invalidateAuthUserCache(undefined, hotelId || undefined, emailHint);
+        res.json({ ok: true });
+        return;
+      }
       res.status(404).json({ error: 'Team member not found in your property' });
+      return;
+    }
+    if (target.id === req.user!.id || target.email.toLowerCase() === req.user!.email.toLowerCase()) {
+      res.status(400).json({ error: 'Cannot delete your own account.' });
       return;
     }
     const allowed = ALLOWED_SUB_ROLES[req.user!.role] || [];
@@ -834,8 +858,9 @@ saasRouter.delete('/team/:id', requireRoles('owner', 'gm', 'manager'), async (re
       return;
     }
     await removeFirebaseAccount(target.firebase_uid, target.email);
-    deleteUserSafely(id);
-    invalidateAuthUserCache(id);
+    deleteUserSafely(target.id);
+    deleteUserByEmailSafely(target.email);
+    invalidateAuthUserCache(target.id, hotelId || undefined, target.email);
     res.json({ ok: true });
   } catch (err) {
     console.error('Team delete error:', err instanceof Error ? err.message : 'error');

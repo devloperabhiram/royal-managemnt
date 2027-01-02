@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { db } from '../db/client.ts';
 import { evaluateAndEnforceHotelSubscription } from '../services/subscriptionGuard.ts';
-import { hydrateUserFromFirestore, isFirebaseAdminConfigured } from '../services/firebaseAdmin.ts';
+import { hydrateAllSaasRecordsFromFirestore, hydrateUserFromFirestore, isFirebaseAdminConfigured, registerFirebasePruneListener } from '../services/firebaseAdmin.ts';
 
 export type UserRole =
   | 'super_admin'
@@ -86,7 +86,14 @@ const AUTH_CACHE_TTL_MS = 5_000;
 const MAX_AUTH_CACHE = 25_000;
 const authUserCache = new Map<string, { user: AuthUser; hotelStatus: string | null; cachedAt: number }>();
 
-export function invalidateAuthUserCache(userId?: number, hotelId?: string) {
+export function invalidateAuthUserCache(userId?: number, hotelId?: string, email?: string) {
+  if (email) {
+    const cleanEmail = email.trim().toLowerCase();
+    authUserCache.delete(`email:${cleanEmail}`);
+    for (const [key, entry] of authUserCache.entries()) {
+      if (entry.user.email.toLowerCase() === cleanEmail) authUserCache.delete(key);
+    }
+  }
   if (userId !== undefined) {
     authUserCache.delete(`id:${userId}`);
     for (const [key, entry] of authUserCache.entries()) {
@@ -102,8 +109,15 @@ export function invalidateAuthUserCache(userId?: number, hotelId?: string) {
     }
     return;
   }
-  authUserCache.clear();
+  if (!email) {
+    authUserCache.clear();
+  }
 }
+
+registerFirebasePruneListener((emails, hotelIds) => {
+  for (const em of emails) invalidateAuthUserCache(undefined, undefined, em);
+  for (const hid of hotelIds) invalidateAuthUserCache(undefined, hid);
+});
 
 function queryAuthUserRow(userId: number, email?: string): (AuthUser & { hotel_status?: string | null }) | undefined {
   if (email) {
@@ -153,6 +167,9 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
   const now = Date.now();
   let cached = authUserCache.get(cacheKey);
   if (!cached || now - cached.cachedAt >= AUTH_CACHE_TTL_MS) {
+    if (process.env.VERCEL === '1' && isFirebaseAdminConfigured()) {
+      await hydrateAllSaasRecordsFromFirestore(false);
+    }
     let row = queryAuthUserRow(decoded.userId, decoded.email);
     if (!row && decoded.email && isFirebaseAdminConfigured()) {
       await hydrateUserFromFirestore(decoded.email);

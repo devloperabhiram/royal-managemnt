@@ -215,7 +215,7 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
   // In-app Delete Confirmation Modal (works across all browsers & webviews)
   const [deleteTarget, setDeleteTarget] = useState<
     | { kind: 'hotel'; id: string; label: string }
-    | { kind: 'user'; id: number; label: string }
+    | { kind: 'user'; id: number; email: string; label: string }
     | null
   >(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -800,7 +800,7 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
                           <button
                             className="btn btn-outline btn-sm"
                             style={{ color: 'var(--color-danger)' }}
-                            onClick={() => setDeleteTarget({ kind: 'user', id: u.id, label: `${u.full_name} (${u.email})` })}
+                            onClick={() => setDeleteTarget({ kind: 'user', id: u.id, email: u.email, label: `${u.full_name} (${u.email})` })}
                           >
                             <Trash2 size={12} />
                           </button>
@@ -1453,13 +1453,23 @@ export function SuperAdminPage({ initialTab, lockedTab, focusSection }: { initia
                   setDeleteBusy(true);
                   try {
                     if (deleteTarget.kind === 'hotel') {
-                      await api(`/api/saas/superadmin/hotels/${deleteTarget.id}`, { method: 'DELETE' });
+                      await api(`/api/saas/superadmin/hotels/${encodeURIComponent(deleteTarget.id)}`, { method: 'DELETE' });
+                      setData(prev => prev ? {
+                        ...prev,
+                        hotels: prev.hotels.filter(h => h.id !== deleteTarget.id),
+                        users: prev.users.filter(u => u.hotel_id !== deleteTarget.id),
+                      } : prev);
                     } else {
-                      await api(`/api/saas/superadmin/users/${deleteTarget.id}`, { method: 'DELETE' });
+                      const q = deleteTarget.email ? `?email=${encodeURIComponent(deleteTarget.email)}` : '';
+                      await api(`/api/saas/superadmin/users/${deleteTarget.id}${q}`, { method: 'DELETE' });
+                      setData(prev => prev ? {
+                        ...prev,
+                        users: prev.users.filter(u => u.id !== deleteTarget.id && u.email.toLowerCase() !== deleteTarget.email.toLowerCase()),
+                      } : prev);
                     }
                     showToast(`Deleted ${deleteTarget.label}`, 'success');
                     setDeleteTarget(null);
-                    loadData();
+                    await loadData();
                   } catch (err) {
                     showToast(err instanceof Error ? err.message : 'Delete failed', 'danger');
                   } finally {

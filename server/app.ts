@@ -63,6 +63,8 @@ export function createApiApp() {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
     if (req.path.startsWith('/api')) {
       res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
     }
     res.setHeader(
       'Content-Security-Policy',

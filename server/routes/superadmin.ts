@@ -15,9 +15,7 @@ function csvCell(v: unknown): string {
 
 // --- 01. SUPER ADMIN DASHBOARD (ZERO FAKE DATA, INDEX-BOUNDED FOR 100K+ SCALE) ---
 superadminRouter.get('/dashboard', requirePlatformAccess('sa-dashboard', 'view'), async (req, res) => {
-  if (process.env.VERCEL === '1') {
-    await hydrateAllSaasRecordsFromFirestore();
-  }
+  await hydrateAllSaasRecordsFromFirestore(true);
   const limit = Math.min(500, Math.max(10, Number(req.query.limit || 250)));
 
   const hotels = db
@@ -116,9 +114,7 @@ superadminRouter.get('/dashboard', requirePlatformAccess('sa-dashboard', 'view')
 
 // --- 02 & 03. PROPERTY LIST, APPROVAL, LIFECYCLE, TRANSFER & WHITE-LABEL ---
 superadminRouter.get('/properties', requirePlatformAccess('sa-properties', 'view'), async (req, res) => {
-  if (process.env.VERCEL === '1') {
-    await hydrateAllSaasRecordsFromFirestore();
-  }
+  await hydrateAllSaasRecordsFromFirestore(true);
   const limit = Math.min(500, Math.max(10, Number(req.query.limit || 250)));
   const offset = Math.max(0, Number(req.query.offset || 0));
   const hotels = db
@@ -142,9 +138,7 @@ superadminRouter.get('/properties', requirePlatformAccess('sa-properties', 'view
 });
 
 superadminRouter.get('/users', requirePlatformAccess('sa-owners', 'view'), async (req, res) => {
-  if (process.env.VERCEL === '1') {
-    await hydrateAllSaasRecordsFromFirestore();
-  }
+  await hydrateAllSaasRecordsFromFirestore(true);
   const limit = Math.min(500, Math.max(10, Number(req.query.limit || 250)));
   const offset = Math.max(0, Number(req.query.offset || 0));
   const users = db

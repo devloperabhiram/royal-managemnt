@@ -3,7 +3,102 @@ import { getAuth } from 'firebase-admin/auth';
 import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import { getDatabase } from 'firebase-admin/database';
 import { db } from '../db/client.ts';
+import { deleteHotelSafely, deleteUserByEmailSafely } from '../db/cleanup.ts';
 import { hashPassword, makeInitials, provisionCleanRoomsForHotel } from '../db/seed.ts';
+
+let onPruneListener: ((emails: string[], hotelIds: string[]) => void) | null = null;
+
+export function registerFirebasePruneListener(fn: (emails: string[], hotelIds: string[]) => void) {
+  onPruneListener = fn;
+}
+
+function emailTombstoneKey(email: string): string {
+  return Buffer.from(email.trim().toLowerCase()).toString('base64url');
+}
+
+let lastCollectionSyncAt = 0;
+let lastSeenSyncVersion: number | null = null;
+let lastVersionProbeAt = 0;
+
+export function resetCollectionSyncCache() {
+  lastCollectionSyncAt = 0;
+  lastSeenSyncVersion = null;
+  lastVersionProbeAt = 0;
+}
+
+async function bumpSaasSyncVersion(fb: App) {
+  resetCollectionSyncCache();
+  if (!process.env.FIREBASE_DATABASE_URL) return;
+  const ver = Date.now();
+  await getDatabase(fb).ref('saas_sync_meta/version').set(ver).catch(() => {});
+  lastSeenSyncVersion = ver;
+}
+
+async function clearUserTombstone(fb: App, email: string) {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail) return;
+  const key = emailTombstoneKey(cleanEmail);
+  if (canUseFirestore()) {
+    try {
+      await getFirestoreDb(fb).collection('saas_tombstones').doc(`user_${key}`).delete();
+    } catch (fsErr) {
+      markFirestoreError(fsErr);
+    }
+  }
+  if (process.env.FIREBASE_DATABASE_URL) {
+    await getDatabase(fb).ref(`saas_tombstones/users/${key}`).remove().catch(() => {});
+  }
+}
+
+async function clearHotelTombstone(fb: App, hotelId: string) {
+  if (!hotelId) return;
+  if (canUseFirestore()) {
+    try {
+      await getFirestoreDb(fb).collection('saas_tombstones').doc(`hotel_${hotelId}`).delete();
+    } catch (fsErr) {
+      markFirestoreError(fsErr);
+    }
+  }
+  if (process.env.FIREBASE_DATABASE_URL) {
+    await getDatabase(fb).ref(`saas_tombstones/hotels/${hotelId}`).remove().catch(() => {});
+  }
+}
+
+async function isUserTombstoned(fb: App, email: string): Promise<boolean> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail) return false;
+  const key = emailTombstoneKey(cleanEmail);
+  if (process.env.FIREBASE_DATABASE_URL) {
+    const rtSnap = await getDatabase(fb).ref(`saas_tombstones/users/${key}`).get().catch(() => null);
+    if (rtSnap?.exists()) return true;
+  }
+  if (canUseFirestore()) {
+    try {
+      const fsSnap = await getFirestoreDb(fb).collection('saas_tombstones').doc(`user_${key}`).get();
+      if (fsSnap.exists) return true;
+    } catch (fsErr) {
+      markFirestoreError(fsErr);
+    }
+  }
+  return false;
+}
+
+async function isHotelTombstoned(fb: App, hotelId: string): Promise<boolean> {
+  if (!hotelId) return false;
+  if (process.env.FIREBASE_DATABASE_URL) {
+    const rtSnap = await getDatabase(fb).ref(`saas_tombstones/hotels/${hotelId}`).get().catch(() => null);
+    if (rtSnap?.exists()) return true;
+  }
+  if (canUseFirestore()) {
+    try {
+      const fsSnap = await getFirestoreDb(fb).collection('saas_tombstones').doc(`hotel_${hotelId}`).get();
+      if (fsSnap.exists) return true;
+    } catch (fsErr) {
+      markFirestoreError(fsErr);
+    }
+  }
+  return false;
+}
 
 let app: App | null = null;
 let initAttempted = false;
@@ -21,6 +116,7 @@ function canUseFirestore(): boolean {
 }
 
 export function isFirebaseAdminConfigured(): boolean {
+  if (process.env.DISABLE_FIREBASE_ADMIN === '1') return false;
   return Boolean(
     process.env.FIREBASE_PROJECT_ID &&
     process.env.FIREBASE_CLIENT_EMAIL &&
@@ -90,6 +186,7 @@ export async function provisionFirebaseAccount(params: {
   if (!fb) return { provisioned: false as const, uid: null, verifyLink: null };
 
   try {
+    await clearUserTombstone(fb, params.email);
     const auth = getAuth(fb);
     const firestore = getFirestoreDb(fb);
 
@@ -161,6 +258,8 @@ export async function provisionFirebaseAccount(params: {
       }
     }
 
+    await bumpSaasSyncVersion(fb);
+
     let verifyLink: string | null = null;
     if (!userRecord.emailVerified) {
       try {
@@ -193,6 +292,7 @@ export async function syncFirebaseUserStatus(params: {
   if (!fb) return;
 
   try {
+    await clearUserTombstone(fb, params.email);
     const auth = getAuth(fb);
     const firestore = getFirestoreDb(fb);
     const rec = params.uid
@@ -234,6 +334,8 @@ export async function syncFirebaseUserStatus(params: {
 
     if (process.env.FIREBASE_DATABASE_URL) {
       await getDatabase(fb).ref(`users/${rec.uid}`).update({
+        uid: rec.uid,
+        email: params.email,
         ...(params.fullName ? { fullName: params.fullName, initials: makeInitials(params.fullName) } : {}),
         ...(params.roleLabel ? { role_label: params.roleLabel } : {}),
         role: params.role,
@@ -243,6 +345,7 @@ export async function syncFirebaseUserStatus(params: {
         emailVerified: params.emailVerified ?? rec.emailVerified,
       });
     }
+    await bumpSaasSyncVersion(fb);
   } catch (err) {
     console.warn('Firebase user sync skipped:', err instanceof Error ? err.message : err);
   }
@@ -286,8 +389,17 @@ export async function removeFirebaseAccount(uid?: string | null, email?: string)
     }
     if (cleanEmail) {
       try {
-        const permKey = Buffer.from(cleanEmail).toString('base64url');
+        const dupSnap = await firestore.collection('users').where('email', '==', cleanEmail).get();
+        for (const docSnap of dupSnap.docs) {
+          await docSnap.ref.delete().catch(() => {});
+        }
+        const permKey = emailTombstoneKey(cleanEmail);
         await firestore.collection('saas_platform_permissions').doc(permKey).delete();
+        await firestore.collection('saas_tombstones').doc(`user_${permKey}`).set({
+          type: 'user',
+          email: cleanEmail,
+          deletedAt: new Date().toISOString(),
+        });
       } catch (fsErr) {
         markFirestoreError(fsErr);
       }
@@ -300,36 +412,104 @@ export async function removeFirebaseAccount(uid?: string | null, email?: string)
       await rtdb.ref(`users/${targetUid}`).remove().catch(() => {});
     }
     if (cleanEmail) {
+      let removedAnyByIndex = false;
       try {
         const byEmail = await rtdb.ref('users').orderByChild('email').equalTo(cleanEmail).get().catch(() => null);
         if (byEmail?.exists()) {
           const val = byEmail.val() as Record<string, unknown>;
           for (const nodeKey of Object.keys(val)) {
             await rtdb.ref(`users/${nodeKey}`).remove().catch(() => {});
+            removedAnyByIndex = true;
           }
         }
       } catch {
         // Ignore query errors
       }
-      const permKey = Buffer.from(cleanEmail).toString('base64url');
+      if (!removedAnyByIndex) {
+        try {
+          const allSnap = await rtdb.ref('users').get().catch(() => null);
+          if (allSnap?.exists()) {
+            const allUsers = allSnap.val() as Record<string, Record<string, unknown>>;
+            for (const [nodeKey, nodeVal] of Object.entries(allUsers)) {
+              if (String(nodeVal?.email || '').trim().toLowerCase() === cleanEmail) {
+                await rtdb.ref(`users/${nodeKey}`).remove().catch(() => {});
+              }
+            }
+          }
+        } catch {
+          // Ignore scan errors
+        }
+      }
+      const permKey = emailTombstoneKey(cleanEmail);
       await rtdb.ref(`saas_platform_permissions/${permKey}`).remove().catch(() => {});
+      await rtdb.ref(`saas_tombstones/users/${permKey}`).set({
+        email: cleanEmail,
+        deletedAt: new Date().toISOString(),
+      }).catch(() => {});
     }
   }
+  await bumpSaasSyncVersion(fb);
 }
 
 export async function removeHotelFromFirebase(hotelId: string) {
   const fb = getFirebaseApp();
   if (!fb || !hotelId) return;
+
+  // Find and remove ALL Firebase users associated with this hotel across containers
+  const linkedUsers = new Map<string, string | null>();
   if (canUseFirestore()) {
     try {
-      await getFirestoreDb(fb).collection('hotels').doc(hotelId).delete();
+      const qSnap = await getFirestoreDb(fb).collection('users').where('hotelId', '==', hotelId).get();
+      for (const docSnap of qSnap.docs) {
+        const d = docSnap.data() as Record<string, unknown>;
+        const em = String(d.email || '').trim().toLowerCase();
+        if (em) linkedUsers.set(em, docSnap.id);
+      }
     } catch (fsErr) {
       markFirestoreError(fsErr);
     }
   }
   if (process.env.FIREBASE_DATABASE_URL) {
-    await getDatabase(fb).ref(`saas_hotels/${hotelId}`).remove().catch(() => {});
+    try {
+      const rtSnap = await getDatabase(fb).ref('users').orderByChild('hotelId').equalTo(hotelId).get().catch(() => null);
+      if (rtSnap?.exists()) {
+        const obj = rtSnap.val() as Record<string, Record<string, unknown>>;
+        for (const [uidKey, u] of Object.entries(obj)) {
+          const em = String(u?.email || '').trim().toLowerCase();
+          if (em && !linkedUsers.has(em)) linkedUsers.set(em, uidKey);
+        }
+      }
+    } catch {
+      // Ignore query errors
+    }
   }
+  for (const [em, uidVal] of linkedUsers.entries()) {
+    await removeFirebaseAccount(uidVal, em);
+    deleteUserByEmailSafely(em);
+  }
+
+  if (canUseFirestore()) {
+    try {
+      const firestore = getFirestoreDb(fb);
+      await firestore.collection('hotels').doc(hotelId).delete();
+      await firestore.collection('saas_tombstones').doc(`hotel_${hotelId}`).set({
+        type: 'hotel',
+        hotelId,
+        deletedAt: new Date().toISOString(),
+      });
+    } catch (fsErr) {
+      markFirestoreError(fsErr);
+    }
+  }
+  if (process.env.FIREBASE_DATABASE_URL) {
+    const rtdb = getDatabase(fb);
+    await rtdb.ref(`saas_hotels/${hotelId}`).remove().catch(() => {});
+    await rtdb.ref(`saas_tombstones/hotels/${hotelId}`).set({
+      hotelId,
+      deletedAt: new Date().toISOString(),
+    }).catch(() => {});
+  }
+  await bumpSaasSyncVersion(fb);
 }
 
 export async function syncHotelDocToFirebase(hotel: {
@@ -376,6 +556,7 @@ export async function syncHotelDocToFirebase(hotel: {
       ...(hotel.grace_expires_at !== undefined ? { graceExpiresAt: hotel.grace_expires_at } : {}),
       ...(hotel.subscription_status !== undefined ? { subscriptionStatus: hotel.subscription_status } : {}),
     };
+    await clearHotelTombstone(fb, hotel.id);
     if (canUseFirestore()) {
       try {
         await getFirestoreDb(fb).collection('hotels').doc(hotel.id).set(
@@ -390,6 +571,7 @@ export async function syncHotelDocToFirebase(hotel: {
     if (process.env.FIREBASE_DATABASE_URL) {
       await getDatabase(fb).ref(`saas_hotels/${hotel.id}`).set(payload).catch(() => {});
     }
+    await bumpSaasSyncVersion(fb);
   } catch (err) {
     console.warn('Hotel Firebase sync warning:', err instanceof Error ? err.message : err);
   }
@@ -436,6 +618,7 @@ export async function syncUserPermissionsToFirestore(
     if (process.env.FIREBASE_DATABASE_URL) {
       await getDatabase(fb).ref(`saas_platform_permissions/${key}`).set(permDoc).catch(() => {});
     }
+    await bumpSaasSyncVersion(fb);
   } catch (err) {
     console.warn('Firebase permissions sync skipped:', err instanceof Error ? err.message : err);
   }
@@ -527,6 +710,11 @@ export async function hydrateUserFromFirestore(
   if (!cleanEmail) return false;
 
   try {
+    if (await isUserTombstoned(fb, cleanEmail)) {
+      deleteUserByEmailSafely(cleanEmail);
+      return false;
+    }
+
     const firestore = getFirestoreDb(fb);
     let userData: Record<string, unknown> | null = null;
     let resolvedUid = uid || null;
@@ -572,6 +760,11 @@ export async function hydrateUserFromFirestore(
 
     const role = String(userData?.role || claimFallback?.role || 'owner');
     const hotelId = (userData?.hotelId ?? claimFallback?.hotelId ?? null) ? String(userData?.hotelId ?? claimFallback?.hotelId) : null;
+    if (hotelId && (await isHotelTombstoned(fb, hotelId))) {
+      deleteUserByEmailSafely(cleanEmail);
+      deleteHotelSafely(hotelId);
+      return false;
+    }
     const fullName = String(userData?.fullName || userData?.full_name || claimFallback?.name || cleanEmail.split('@')[0]);
     const initials = String(userData?.initials || makeInitials(fullName));
     const roleLabel = String(userData?.role_label || role);
@@ -600,6 +793,10 @@ export async function hydrateUserFromFirestore(
       }
     }
 
+    if (hotelId && !db.prepare('SELECT 1 FROM hotels WHERE id = ?').get(hotelId)) {
+      deleteUserByEmailSafely(cleanEmail);
+      return false;
+    }
     const existing = db.prepare('SELECT id FROM users WHERE lower(email) = lower(?)').get(cleanEmail) as { id: number } | undefined;
     const pwdHash = plainPasswordIfVerified ? hashPassword(plainPasswordIfVerified) : hashPassword(`${cleanEmail}_${Date.now()}`);
     let localUserId: number;
@@ -680,61 +877,192 @@ export async function hydrateUserFromFirestore(
   }
 }
 
-let lastCollectionSyncAt = 0;
-
 export async function hydrateAllSaasRecordsFromFirestore(force = false): Promise<void> {
   const fb = getFirebaseApp();
   if (!fb) return;
   const now = Date.now();
-  if (!force && now - lastCollectionSyncAt < 30_000) return;
+  if (!force && now - lastCollectionSyncAt < 30_000) {
+    if (process.env.FIREBASE_DATABASE_URL) {
+      if (now - lastVersionProbeAt < 1_000) return;
+      lastVersionProbeAt = now;
+      const verSnap = await getDatabase(fb).ref('saas_sync_meta/version').get().catch(() => null);
+      const remoteVer = verSnap?.exists() ? Number(verSnap.val()) : null;
+      if (remoteVer !== null && remoteVer === lastSeenSyncVersion) return;
+    } else {
+      return;
+    }
+  }
   lastCollectionSyncAt = now;
 
   try {
-    let hotelEntries: Array<[string, Record<string, unknown>]> = [];
-    let userEntries: Array<[string, Record<string, unknown>]> = [];
-    let permEntries: Array<{ email?: string; customRoleName?: string; permissions?: Array<{ section_key: string; can_view?: boolean; can_create?: boolean; can_edit?: boolean; can_delete?: boolean; can_approve?: boolean }> }> = [];
+    const hotelMap = new Map<string, Record<string, unknown>>();
+    const userByEmail = new Map<string, { uid: string; data: Record<string, unknown> }>();
+    const permByEmail = new Map<string, { email?: string; customRoleName?: string; permissions?: Array<{ section_key: string; can_view?: boolean; can_create?: boolean; can_edit?: boolean; can_delete?: boolean; can_approve?: boolean }> }>();
+    const tombstonedEmails = new Set<string>();
+    const tombstonedHotels = new Set<string>();
+    let remoteLoaded = false;
 
     if (canUseFirestore()) {
       try {
         const firestore = getFirestoreDb(fb);
-        const [hSnap, uSnap, pSnap] = await Promise.all([
+        const [hSnap, uSnap, pSnap, tSnap] = await Promise.all([
           firestore.collection('hotels').limit(500).get(),
           firestore.collection('users').limit(500).get(),
           firestore.collection('saas_platform_permissions').limit(500).get(),
+          firestore.collection('saas_tombstones').limit(1000).get(),
         ]);
-        hotelEntries = hSnap.docs.map(d => [d.id, d.data() as Record<string, unknown>]);
-        userEntries = uSnap.docs.map(d => [d.id, d.data() as Record<string, unknown>]);
-        permEntries = pSnap.docs.map(d => d.data() as (typeof permEntries)[number]);
+        remoteLoaded = true;
+        for (const d of tSnap.docs) {
+          const td = d.data() as Record<string, unknown>;
+          if (td.type === 'user' && td.email) tombstonedEmails.add(String(td.email).trim().toLowerCase());
+          if (td.type === 'hotel' && td.hotelId) tombstonedHotels.add(String(td.hotelId).trim());
+        }
+        for (const d of hSnap.docs) {
+          hotelMap.set(d.id, d.data() as Record<string, unknown>);
+        }
+        for (const d of uSnap.docs) {
+          const u = d.data() as Record<string, unknown>;
+          const em = String(u.email || '').trim().toLowerCase();
+          if (em) userByEmail.set(em, { uid: d.id, data: u });
+        }
+        for (const d of pSnap.docs) {
+          const p = d.data() as { email?: string; customRoleName?: string; permissions?: Array<{ section_key: string; can_view?: boolean; can_create?: boolean; can_edit?: boolean; can_delete?: boolean; can_approve?: boolean }> };
+          const em = String(p.email || '').trim().toLowerCase();
+          if (em) permByEmail.set(em, p);
+        }
       } catch (fsErr) {
         markFirestoreError(fsErr);
       }
     }
 
-    if (hotelEntries.length === 0 && userEntries.length === 0 && process.env.FIREBASE_DATABASE_URL) {
+    if (process.env.FIREBASE_DATABASE_URL) {
       const rtdb = getDatabase(fb);
-      const [hSnap, uSnap, pSnap] = await Promise.all([
+      const [hSnap, uSnap, pSnap, tUsersSnap, tHotelsSnap, verSnap] = await Promise.all([
         rtdb.ref('saas_hotels').get().catch(() => null),
         rtdb.ref('users').get().catch(() => null),
         rtdb.ref('saas_platform_permissions').get().catch(() => null),
+        rtdb.ref('saas_tombstones/users').get().catch(() => null),
+        rtdb.ref('saas_tombstones/hotels').get().catch(() => null),
+        rtdb.ref('saas_sync_meta/version').get().catch(() => null),
       ]);
-      if (hSnap?.exists()) hotelEntries = Object.entries(hSnap.val() as Record<string, Record<string, unknown>>);
-      if (uSnap?.exists()) userEntries = Object.entries(uSnap.val() as Record<string, Record<string, unknown>>);
-      if (pSnap?.exists()) permEntries = Object.values(pSnap.val() as Record<string, (typeof permEntries)[number]>);
+      remoteLoaded = true;
+      if (verSnap?.exists()) {
+        lastSeenSyncVersion = Number(verSnap.val());
+      }
+      if (tUsersSnap?.exists()) {
+        for (const val of Object.values(tUsersSnap.val() as Record<string, Record<string, unknown>>)) {
+          const em = String(val?.email || '').trim().toLowerCase();
+          if (em) tombstonedEmails.add(em);
+        }
+      }
+      if (tHotelsSnap?.exists()) {
+        for (const [k, val] of Object.entries(tHotelsSnap.val() as Record<string, Record<string, unknown>>)) {
+          const hid = String(val?.hotelId || k || '').trim();
+          if (hid) tombstonedHotels.add(hid);
+        }
+      }
+      if (hSnap?.exists()) {
+        for (const [hid, hVal] of Object.entries(hSnap.val() as Record<string, Record<string, unknown>>)) {
+          const prev = hotelMap.get(hid) || {};
+          hotelMap.set(hid, { ...prev, ...hVal });
+        }
+      }
+      if (uSnap?.exists()) {
+        for (const [uid, uVal] of Object.entries(uSnap.val() as Record<string, Record<string, unknown>>)) {
+          const em = String(uVal?.email || '').trim().toLowerCase();
+          if (!em) continue;
+          const prev = userByEmail.get(em)?.data || {};
+          userByEmail.set(em, { uid, data: { ...prev, ...uVal } });
+        }
+      }
+      if (pSnap?.exists()) {
+        for (const pVal of Object.values(pSnap.val() as Record<string, { email?: string; customRoleName?: string; permissions?: Array<{ section_key: string; can_view?: boolean; can_create?: boolean; can_edit?: boolean; can_delete?: boolean; can_approve?: boolean }> }>)) {
+          const em = String(pVal?.email || '').trim().toLowerCase();
+          if (em) permByEmail.set(em, pVal);
+        }
+      }
     }
 
-    for (const [hid, hData] of hotelEntries) {
+    // Filter out tombstoned entries before upserting
+    for (const hid of tombstonedHotels) {
+      hotelMap.delete(hid);
+    }
+    for (const em of tombstonedEmails) {
+      userByEmail.delete(em);
+      permByEmail.delete(em);
+    }
+    for (const [em, entry] of [...userByEmail.entries()]) {
+      const hid = entry.data.hotelId ? String(entry.data.hotelId) : '';
+      if (hid && tombstonedHotels.has(hid)) {
+        userByEmail.delete(em);
+      }
+    }
+
+    // Authoritative SQLite pruning across warm Vercel containers
+    const envProtected = new Set(
+      [process.env.SUPERADMIN_EMAIL, process.env.DEVELOPER_EMAIL]
+        .map(s => (s || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const prunedHotels: string[] = [];
+    const prunedEmails: string[] = [];
+
+    const localHotels = db.prepare('SELECT id FROM hotels').all() as Array<{ id: string }>;
+    for (const lh of localHotels) {
+      const missingAuthoritative = remoteLoaded && hotelMap.size > 0 && !hotelMap.has(lh.id) && process.env.VERCEL === '1';
+      if (tombstonedHotels.has(lh.id) || missingAuthoritative) {
+        deleteHotelSafely(lh.id);
+        prunedHotels.push(lh.id);
+      }
+    }
+
+    const localUsers = db.prepare('SELECT id, email, created_by, firebase_uid FROM users').all() as Array<{
+      id: number;
+      email: string;
+      created_by: string | null;
+      firebase_uid: string | null;
+    }>;
+    for (const lu of localUsers) {
+      const em = lu.email.trim().toLowerCase();
+      const isProtected = envProtected.has(em) && !tombstonedEmails.has(em);
+      const missingAuthoritative =
+        !isProtected &&
+        remoteLoaded &&
+        userByEmail.size > 0 &&
+        !userByEmail.has(em) &&
+        (process.env.VERCEL === '1' || lu.created_by === 'FIREBASE_SYNC' || Boolean(lu.firebase_uid));
+      if (tombstonedEmails.has(em) || missingAuthoritative) {
+        deleteUserByEmailSafely(em);
+        prunedEmails.push(em);
+      }
+    }
+
+    if ((prunedEmails.length > 0 || prunedHotels.length > 0) && onPruneListener) {
+      onPruneListener(prunedEmails, prunedHotels);
+    }
+
+    for (const [hid, hData] of hotelMap.entries()) {
       upsertHotelFromFirestoreDoc(hid, hData);
     }
 
     const emailToId = new Map<string, number>();
-    for (const [uid, u] of userEntries) {
-      const cleanEmail = String(u.email || '').trim().toLowerCase();
-      if (!cleanEmail) continue;
+    for (const [cleanEmail, { uid, data: u }] of userByEmail.entries()) {
+      const name = String(u.fullName || u.full_name || cleanEmail.split('@')[0]);
+      const role = String(u.role || 'owner');
+      const roleLabel = String(u.role_label || role);
+      const department = String(u.department || 'Operations');
+      const rawHotelId = u.hotelId ? String(u.hotelId) : null;
+      const hotelExists = rawHotelId ? Boolean(db.prepare('SELECT 1 FROM hotels WHERE id = ?').get(rawHotelId)) : true;
+      if (rawHotelId && !hotelExists) {
+        // Orphaned Firebase user whose hotel no longer exists: keep pruned cleanly
+        deleteUserByEmailSafely(cleanEmail);
+        continue;
+      }
+      const hotelId = rawHotelId;
+      const status = String(u.status || 'active');
+      const emailVerified = u.emailVerified === false ? 0 : 1;
       const existing = db.prepare('SELECT id FROM users WHERE lower(email) = lower(?)').get(cleanEmail) as { id: number } | undefined;
       if (!existing) {
-        const name = String(u.fullName || u.full_name || cleanEmail.split('@')[0]);
-        const role = String(u.role || 'owner');
-        const hotelId = u.hotelId ? String(u.hotelId) : null;
         const ins = db
           .prepare(
             `INSERT OR IGNORE INTO users (firebase_uid, email, password_hash, full_name, initials, role, role_label, department, hotel_id, status, email_verified, created_by)
@@ -747,40 +1075,61 @@ export async function hydrateAllSaasRecordsFromFirestore(force = false): Promise
             name,
             String(u.initials || makeInitials(name)),
             role,
-            String(u.role_label || role),
-            String(u.department || 'Operations'),
+            roleLabel,
+            department,
             hotelId,
-            String(u.status || 'active'),
-            u.emailVerified === false ? 0 : 1
+            status,
+            emailVerified
           );
         emailToId.set(cleanEmail, Number(ins.lastInsertRowid));
       } else {
+        db.prepare(
+          `UPDATE users SET
+            firebase_uid = COALESCE(?, firebase_uid),
+            full_name = ?,
+            initials = ?,
+            role = ?,
+            role_label = ?,
+            department = ?,
+            hotel_id = ?,
+            status = ?,
+            email_verified = ?
+           WHERE id = ?`
+        ).run(
+          uid,
+          name,
+          String(u.initials || makeInitials(name)),
+          role,
+          roleLabel,
+          department,
+          hotelId,
+          status,
+          emailVerified,
+          existing.id
+        );
         emailToId.set(cleanEmail, existing.id);
       }
     }
 
-    for (const pData of permEntries) {
-      const cleanEmail = String(pData.email || '').trim().toLowerCase();
+    for (const [cleanEmail, pData] of permByEmail.entries()) {
       const uid = emailToId.get(cleanEmail);
       if (!uid || !Array.isArray(pData.permissions) || pData.permissions.length === 0) continue;
-      const existingPermCount = (db.prepare('SELECT COUNT(*) as c FROM platform_user_permissions WHERE user_id = ?').get(uid) as { c: number }).c;
-      if (existingPermCount === 0) {
-        const stmt = db.prepare(
-          `INSERT INTO platform_user_permissions (user_id, section_key, custom_role_name, can_view, can_create, can_edit, can_delete, can_approve, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+      db.prepare('DELETE FROM platform_user_permissions WHERE user_id = ?').run(uid);
+      const stmt = db.prepare(
+        `INSERT INTO platform_user_permissions (user_id, section_key, custom_role_name, can_view, can_create, can_edit, can_delete, can_approve, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+      );
+      for (const p of pData.permissions) {
+        stmt.run(
+          uid,
+          p.section_key,
+          pData.customRoleName || '',
+          p.can_view ? 1 : 0,
+          p.can_create ? 1 : 0,
+          p.can_edit ? 1 : 0,
+          p.can_delete ? 1 : 0,
+          p.can_approve ? 1 : 0
         );
-        for (const p of pData.permissions) {
-          stmt.run(
-            uid,
-            p.section_key,
-            pData.customRoleName || '',
-            p.can_view ? 1 : 0,
-            p.can_create ? 1 : 0,
-            p.can_edit ? 1 : 0,
-            p.can_delete ? 1 : 0,
-            p.can_approve ? 1 : 0
-          );
-        }
       }
     }
   } catch (err) {
