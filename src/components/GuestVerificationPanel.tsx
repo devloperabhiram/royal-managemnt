@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import jsQR from 'jsqr';
 import {
   ShieldCheck,
   ShieldAlert,
@@ -10,6 +11,8 @@ import {
   RotateCcw,
   Upload,
   ExternalLink,
+  Camera,
+  QrCode,
 } from 'lucide-react';
 import { api } from '../api/client.ts';
 
@@ -118,6 +121,14 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
   const dlPollRef = useRef<number | null>(null);
   const dlPopupRef = useRef<Window | null>(null);
 
+  // Live Camera & QR Image Scanner (Zero-API Aadhaar Secure QR)
+  const [camActive, setCamActive] = useState(false);
+  const [qrBusy, setQrBusy] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const rafRef = useRef<number | null>(null);
+
   // Offline e-KYC (.zip / .xml) state — zero API calls required
   const [offlineFileB64, setOfflineFileB64] = useState('');
   const [offlineFileName, setOfflineFileName] = useState('');
@@ -129,6 +140,23 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
   const [pinError, setPinError] = useState('');
   const [pinPlaces, setPinPlaces] = useState<PincodePlace[]>([]);
   const lastFetchedPin = useRef('');
+
+  const stopQrCamera = useCallback(() => {
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) {
+        track.stop();
+      }
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCamActive(false);
+  }, []);
 
   useEffect(() => {
     api<{ configured: boolean; digilockerReady?: boolean }>('/api/verify/config')
@@ -143,8 +171,9 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
 
     return () => {
       if (dlPollRef.current) window.clearInterval(dlPollRef.current);
+      stopQrCamera();
     };
-  }, []);
+  }, [stopQrCamera]);
 
   const applySuccessResponse = useCallback(
     (data: VerifyResponse, fallbackLabel: string) => {
@@ -248,10 +277,27 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
       const res = await fetch(`/api/verify/digilocker/auth-url?full_name=${encodeURIComponent(value.fullName)}`, {
         credentials: 'include',
       });
-      const data = (await res.json()) as { configured?: boolean; authUrl?: string; state?: string; error?: string };
+      const data = (await res.json()) as {
+        configured?: boolean;
+        authUrl?: string;
+        state?: string;
+        portalMode?: string;
+        portalUrl?: string;
+        notice?: string;
+        error?: string;
+      };
+      if (res.ok && !data.configured && data.portalUrl) {
+        setDlBusy(false);
+        window.open(data.portalUrl, '_blank', 'noopener,noreferrer');
+        setVerifyNotice(
+          data.notice ||
+            'DigiLocker portal opened (Zero-API mode). Scan Aadhaar Secure QR or upload downloaded e-KYC .xml / .zip below.'
+        );
+        return;
+      }
       if (!res.ok || !data.configured || !data.authUrl || !data.state) {
         setDlBusy(false);
-        setVerifyError(data.error || 'Official DigiLocker login is awaiting partner activation.');
+        setVerifyError(data.error || 'Unable to start DigiLocker verification.');
         return;
       }
 
@@ -280,6 +326,137 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
       setDlBusy(false);
       setVerifyError(err instanceof Error ? err.message : 'Unable to start DigiLocker verification.');
     }
+  };
+
+  const submitQrPayload = useCallback(
+    async (qrPayload: string) => {
+      setQrBusy(true);
+      setVerifyError('');
+      setVerifyNotice('');
+      try {
+        const res = await fetch('/api/verify/identity', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({
+            mode: 'qr',
+            id_type: 'Aadhaar Card',
+            qr_payload: qrPayload,
+            full_name: value.fullName,
+          }),
+        });
+        const data = (await res.json()) as VerifyResponse;
+        if (data.ageRevoked) {
+          applyAgeRevoke(data.error || 'Age not enough to check-in. Check-in revoked.', data.age);
+          return;
+        }
+        if (!res.ok || !data.verified) {
+          setVerifyError(data.error || 'Invalid Aadhaar QR code — could not verify.');
+          return;
+        }
+        applySuccessResponse(data, 'Aadhaar Secure QR Verified & Locked');
+      } catch (err) {
+        setVerifyError(err instanceof Error ? err.message : 'QR verification failed.');
+      } finally {
+        setQrBusy(false);
+      }
+    },
+    [value.fullName, applyAgeRevoke, applySuccessResponse]
+  );
+
+  const startQrCamera = async () => {
+    setVerifyError('');
+    setVerifyNotice('');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setVerifyError('Live camera not available in this browser. Use "Scan QR Image" or upload e-KYC .zip / .xml below.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      setCamActive(true);
+      const startStreamLoop = () => {
+        const vid = videoRef.current;
+        if (!vid) {
+          if (streamRef.current) {
+            rafRef.current = window.requestAnimationFrame(startStreamLoop);
+          }
+          return;
+        }
+        vid.srcObject = stream;
+        void vid.play().catch(() => {});
+        const scanLoop = () => {
+          const v = videoRef.current;
+          const c = canvasRef.current;
+          if (!v || !c || !streamRef.current) return;
+          if (v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0) {
+            c.width = v.videoWidth;
+            c.height = v.videoHeight;
+            const ctx = c.getContext('2d', { willReadFrequently: true });
+            if (ctx) {
+              ctx.drawImage(v, 0, 0, c.width, c.height);
+              const imgData = ctx.getImageData(0, 0, c.width, c.height);
+              const code = jsQR(imgData.data, imgData.width, imgData.height, { inversionAttempts: 'attemptBoth' });
+              if (code?.data) {
+                stopQrCamera();
+                void submitQrPayload(code.data);
+                return;
+              }
+            }
+          }
+          rafRef.current = window.requestAnimationFrame(scanLoop);
+        };
+        rafRef.current = window.requestAnimationFrame(scanLoop);
+      };
+      rafRef.current = window.requestAnimationFrame(startStreamLoop);
+    } catch {
+      stopQrCamera();
+      setVerifyError('Camera permission denied or unavailable. Use "Scan QR Image" or upload e-KYC .zip / .xml below.');
+    }
+  };
+
+  const handleQrImageFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setVerifyError('');
+    setVerifyNotice('');
+    setQrBusy(true);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const maxDim = 1600;
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          setQrBusy(false);
+          setVerifyError('Unable to inspect image.');
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const decoded = jsQR(imgData.data, imgData.width, imgData.height, { inversionAttempts: 'attemptBoth' });
+        if (!decoded?.data) {
+          setQrBusy(false);
+          setVerifyError('No readable Aadhaar QR code detected in the uploaded image. Try a clearer crop or e-KYC .zip/.xml.');
+          return;
+        }
+        void submitQrPayload(decoded.data);
+      };
+      img.onerror = () => {
+        setQrBusy(false);
+        setVerifyError('Unsupported image file.');
+      };
+      if (typeof reader.result === 'string') img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
   };
 
   const handleOfflineFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -474,6 +651,7 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
   }, [value.pincode, lookupPincode]);
 
   const unlockForReset = () => {
+    stopQrCamera();
     setVerifyError('');
     setVerifyNotice('');
     setOtpRefId('');
@@ -691,11 +869,46 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
             )}
 
             {!dlReady && (
-              <button type="button" className="btn btn-outline btn-sm" disabled={dlBusy} onClick={() => void handleStartDigiLocker()}>
-                <ExternalLink size={13} /> Official DigiLocker Login
-              </button>
+              <>
+                <button type="button" className="btn btn-gold btn-sm" disabled={dlBusy} onClick={() => void handleStartDigiLocker()}>
+                  <ExternalLink size={13} /> Open DigiLocker Portal (Free)
+                </button>
+                <a
+                  href="https://myaadhaar.uidai.gov.in/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-outline btn-sm"
+                  style={{ textDecoration: 'none' }}
+                >
+                  <ExternalLink size={13} /> myAadhaar (.zip / QR)
+                </a>
+              </>
             )}
+
+            <button
+              type="button"
+              className={`btn btn-sm ${camActive ? 'btn-gold' : 'btn-outline'}`}
+              disabled={qrBusy}
+              onClick={() => (camActive ? stopQrCamera() : void startQrCamera())}
+            >
+              <Camera size={13} /> {camActive ? 'Stop Camera' : 'Scan Aadhaar QR (Camera)'}
+            </button>
+
+            <label className="btn btn-outline btn-sm" style={{ cursor: 'pointer', marginBottom: 0 }}>
+              <QrCode size={13} /> {qrBusy ? 'Scanning QR...' : 'Scan QR Image'}
+              <input type="file" accept="image/*" style={{ display: 'none' }} disabled={qrBusy} onChange={handleQrImageFile} />
+            </label>
           </div>
+
+          {camActive && (
+            <div style={{ display: 'grid', gap: 6, padding: 8, borderRadius: 8, border: '1px solid var(--border-subtle)', background: 'rgba(0,0,0,0.35)' }}>
+              <video ref={videoRef} playsInline muted style={{ width: '100%', maxHeight: 240, borderRadius: 6, objectFit: 'cover' }} />
+              <canvas ref={canvasRef} style={{ display: 'none' }} />
+              <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                Point camera at guest&apos;s DigiLocker or Aadhaar card Secure QR code — auto-detects and verifies.
+              </span>
+            </div>
+          )}
 
           {otpRefId && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'flex-end' }}>

@@ -189,9 +189,12 @@ verificationRouter.get('/digilocker/auth-url', (req, res) => {
     originUrl,
   });
   if (!out.configured) {
-    res.status(503).json({
+    res.json({
       configured: false,
-      error: 'Direct DigiLocker Partner access is awaiting activation. You can verify using Offline Aadhaar e-KYC (.zip/.xml) or Aadhaar Secure QR below.',
+      portalMode: 'resident_portal',
+      portalUrl: 'https://www.digilocker.gov.in/',
+      uidaiOfflineUrl: 'https://myaadhaar.uidai.gov.in/',
+      notice: 'Resident DigiLocker portal ready (Zero-API mode). Sign in to download e-Aadhaar XML or show Aadhaar Secure QR, then scan/upload below.',
     });
     return;
   }

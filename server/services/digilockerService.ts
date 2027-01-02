@@ -343,7 +343,7 @@ export function createDigiLockerAuthSession(params: {
   if (!cfg.configured) {
     return {
       configured: false,
-      error: 'Official DigiLocker Requesting Entity access is awaiting partner activation.',
+      error: 'Resident DigiLocker portal mode active (Zero-API).',
     };
   }
 
