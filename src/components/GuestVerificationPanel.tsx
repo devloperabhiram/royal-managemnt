@@ -9,7 +9,6 @@ import {
   CheckCircle2,
   XCircle,
   RotateCcw,
-  Upload,
   ExternalLink,
   FileCheck2,
   ArrowRight,
@@ -40,7 +39,7 @@ export function CheckInAadhaarGate({
               Does the Guest have e-Aadhaar ready?
             </strong>
             <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--text-muted)' }}>
-              Confirm whether the guest already has their e-Aadhaar PDF or Offline e-KYC (.zip / .xml) available for instant verification and 18+ age check.
+              Confirm whether the guest already has their e-Aadhaar (.pdf) available for instant verification, auto-fill, and 18+ age check.
             </p>
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
@@ -66,10 +65,10 @@ export function CheckInAadhaarGate({
           <div style={{ display: 'grid', gap: 4 }}>
             <strong style={{ fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: 8 }}>
               <ExternalLink size={17} style={{ color: 'var(--gold-accent, #d4af37)' }} />
-              Download e-Aadhaar / DigiLocker / Offline e-KYC
+              Download Official e-Aadhaar (.pdf)
             </strong>
             <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-              Open any official government portal below to download the guest&apos;s e-Aadhaar PDF or Offline e-KYC (.zip), then click <strong>Next</strong> to enter details and verify.
+              Open DigiLocker or myAadhaar below to download the guest&apos;s official <strong>e-Aadhaar PDF</strong>, then click <strong>Next</strong> to upload, verify, and auto-fill details.
             </p>
           </div>
 
@@ -115,7 +114,7 @@ export function CheckInAadhaarGate({
               gap: 4,
             }}
           >
-            <div><strong>Steps:</strong> Sign in with Aadhaar + Captcha + OTP → Download <strong>e-Aadhaar PDF</strong> or <strong>Offline e-KYC (.zip)</strong>.</div>
+            <div><strong>Steps:</strong> Sign in with Aadhaar + Captcha + OTP → Click <strong>Download Aadhaar (.pdf)</strong>.</div>
             <div><strong>e-Aadhaar PDF Password:</strong> First 4 CAPITAL letters of Name + Year of Birth (<code>YYYY</code>), e.g. <code>ABHI1998</code>.</div>
           </div>
         </div>
@@ -255,12 +254,6 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
   const [otpReady, setOtpReady] = useState(false);
   const dlPollRef = useRef<number | null>(null);
   const dlPopupRef = useRef<Window | null>(null);
-
-  // Offline e-KYC (.zip / .xml) state — zero API calls required
-  const [offlineFileB64, setOfflineFileB64] = useState('');
-  const [offlineFileName, setOfflineFileName] = useState('');
-  const [offlineShareCode, setOfflineShareCode] = useState('');
-  const [offlineBusy, setOfflineBusy] = useState(false);
 
   // e-Aadhaar PDF (.pdf + NAME4+YYYY password) state
   const [pdfFileB64, setPdfFileB64] = useState('');
@@ -444,57 +437,6 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
     }
   };
 
-  const handleOfflineFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setVerifyError('');
-    setOfflineFileName(file.name);
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setOfflineFileB64(reader.result);
-      }
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
-  };
-
-  const handleVerifyOfflineKyc = async () => {
-    setOfflineBusy(true);
-    setVerifyError('');
-    setVerifyNotice('');
-    try {
-      const res = await fetch('/api/verify/offline-kyc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({
-          file_base64: offlineFileB64,
-          file_name: offlineFileName,
-          share_code: offlineShareCode,
-          full_name: value.fullName,
-        }),
-      });
-      const data = (await res.json()) as VerifyResponse;
-      if (data.ageRevoked) {
-        applyAgeRevoke(data.error || 'Age not enough to check-in. Check-in revoked.', data.age);
-        return;
-      }
-      if (!res.ok || !(data.verified || data.formatAndAgeValid)) {
-        setVerifyError(data.error || 'Offline Aadhaar e-KYC verification failed.');
-        return;
-      }
-      applySuccessResponse(data, 'Offline e-KYC Verified & Locked');
-      setOfflineFileB64('');
-      setOfflineFileName('');
-      setOfflineShareCode('');
-    } catch (err) {
-      setVerifyError(err instanceof Error ? err.message : 'Failed to process Offline e-KYC file.');
-    } finally {
-      setOfflineBusy(false);
-    }
-  };
-
   const handlePdfSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -541,6 +483,7 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
         new Set(
           [
             pdfPassword.trim(),
+            pdfPassword.trim().toUpperCase(),
             year && alphaName.length >= 1 ? `${alphaName}${year}` : '',
             year && nonSpaceName.length >= 1 ? `${nonSpaceName}${year}` : '',
             '',
@@ -588,7 +531,7 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
           .replace(/\s+/g, ' ')
           .trim();
 
-        const vp = page.getViewport({ scale: 2.6 });
+        const vp = page.getViewport({ scale: 3.0 });
         const canvas = document.createElement('canvas');
         canvas.width = Math.round(vp.width);
         canvas.height = Math.round(vp.height);
@@ -596,7 +539,9 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
         if (ctx) {
           await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
           const scanRegion = (sx: number, sy: number, sw: number, sh: number): string => {
-            const img = ctx.getImageData(sx, sy, sw, sh);
+            const safeW = Math.max(1, Math.min(sw, canvas.width - sx));
+            const safeH = Math.max(1, Math.min(sh, canvas.height - sy));
+            const img = ctx.getImageData(sx, sy, safeW, safeH);
             const hit = jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
             return hit?.data || '';
           };
@@ -605,7 +550,9 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
           qrPayload =
             scanRegion(0, 0, w, h) ||
             scanRegion(Math.floor(w * 0.45), Math.floor(h * 0.35), Math.ceil(w * 0.55), Math.ceil(h * 0.65)) ||
-            scanRegion(0, Math.floor(h * 0.45), w, Math.ceil(h * 0.55));
+            scanRegion(0, Math.floor(h * 0.45), Math.ceil(w * 0.6), Math.ceil(h * 0.55)) ||
+            scanRegion(Math.floor(w * 0.45), 0, Math.ceil(w * 0.55), Math.ceil(h * 0.5)) ||
+            scanRegion(0, Math.floor(h * 0.5), w, Math.ceil(h * 0.5));
         }
       } finally {
         await pdfDoc.cleanup().catch(() => {});
@@ -790,9 +737,6 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
     setOtpRefId('');
     setOtpCode('');
     setOtpMaskedHint('');
-    setOfflineFileB64('');
-    setOfflineFileName('');
-    setOfflineShareCode('');
     setPdfFileB64('');
     setPdfBytes(null);
     setPdfFileName('');
@@ -1030,41 +974,6 @@ export function GuestVerificationPanel({ value, onChange, allowNameInput = true 
               </button>
             </div>
           )}
-
-          {/* Zero-API Local UIDAI Paperless Offline e-KYC (.zip / .xml) */}
-          <div
-            style={{
-              display: 'flex',
-              flexWrap: 'wrap',
-              gap: 8,
-              alignItems: 'center',
-              padding: 10,
-              borderRadius: 8,
-              border: '1px dashed var(--border-subtle)',
-              background: 'rgba(255,255,255,0.02)',
-            }}
-          >
-            <label className="btn btn-outline btn-sm" style={{ cursor: 'pointer', marginBottom: 0 }}>
-              <Upload size={13} /> {offlineFileName ? `Selected: ${offlineFileName}` : 'Upload Aadhaar Offline e-KYC (.zip / .xml)'}
-              <input type="file" accept=".zip,.xml,application/zip,text/xml,application/xml" style={{ display: 'none' }} onChange={handleOfflineFileSelect} />
-            </label>
-            <input
-              className="form-input"
-              style={{ flex: '0 1 150px', fontSize: '0.8rem' }}
-              maxLength={8}
-              value={offlineShareCode}
-              onChange={e => setOfflineShareCode(e.target.value.trim())}
-              placeholder="4-digit Share Code"
-            />
-            <button
-              type="button"
-              className="btn btn-gold btn-sm"
-              disabled={offlineBusy || !offlineFileB64}
-              onClick={() => void handleVerifyOfflineKyc()}
-            >
-              {offlineBusy ? 'Verifying...' : 'Verify e-KYC & Auto-Fill'}
-            </button>
-          </div>
 
           {/* Zero-API Official e-Aadhaar PDF (NAME4+YYYY Password + PKCS#7 / QR Signature Check) */}
           <div

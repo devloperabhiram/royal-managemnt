@@ -563,10 +563,15 @@ export function verifyPdfDigitalSignature(pdfBuf: Buffer): PdfSignatureVerificat
     let digestVerified = false;
     let rsaVerified = false;
 
-    const signerCert = certs[certs.length - 1];
-    const certPem = forge.pki.certificateToPem(signerCert);
-    const x509 = new crypto.X509Certificate(certPem);
     const sigBytes = Buffer.from(cap.signature, 'binary');
+    const sigAlg = hashAlg === 'sha1' ? 'RSA-SHA1' : hashAlg === 'sha384' ? 'RSA-SHA384' : hashAlg === 'sha512' ? 'RSA-SHA512' : 'RSA-SHA256';
+    const dataToVerify = (() => {
+      if (attrs.length > 0) {
+        const setAsn1 = forge.asn1.create(forge.asn1.Class.UNIVERSAL, forge.asn1.Type.SET, true, attrs);
+        return Buffer.from(forge.asn1.toDer(setAsn1).getBytes(), 'binary');
+      }
+      return signedBytes;
+    })();
 
     if (attrs.length > 0) {
       let embeddedDigest: Buffer | null = null;
@@ -583,26 +588,36 @@ export function verifyPdfDigitalSignature(pdfBuf: Buffer): PdfSignatureVerificat
         }
       }
       if (!embeddedDigest || embeddedDigest.length !== computedDigest.length || !crypto.timingSafeEqual(embeddedDigest, computedDigest)) {
+        const fallbackCert = new crypto.X509Certificate(forge.pki.certificateToPem(certs[certs.length - 1]));
         return {
           hasSignature: true,
           signatureValid: false,
-          signerSubject: x509.subject,
-          signerIssuer: x509.issuer,
+          signerSubject: fallbackCert.subject,
+          signerIssuer: fallbackCert.issuer,
           error: 'Tampered e-Aadhaar PDF detected: document bytes were altered after digital signing.',
         };
       }
       digestVerified = true;
-
-      // Verify RSA signature over DER SET OF authenticatedAttributes (PKCS#7 / RFC 5652)
-      const setAsn1 = forge.asn1.create(forge.asn1.Class.UNIVERSAL, forge.asn1.Type.SET, true, attrs);
-      const setDer = Buffer.from(forge.asn1.toDer(setAsn1).getBytes(), 'binary');
-      const sigAlg = hashAlg === 'sha1' ? 'RSA-SHA1' : hashAlg === 'sha384' ? 'RSA-SHA384' : hashAlg === 'sha512' ? 'RSA-SHA512' : 'RSA-SHA256';
-      rsaVerified = crypto.createVerify(sigAlg).update(setDer).verify(x509.publicKey, sigBytes);
     } else {
-      const sigAlg = hashAlg === 'sha1' ? 'RSA-SHA1' : hashAlg === 'sha384' ? 'RSA-SHA384' : hashAlg === 'sha512' ? 'RSA-SHA512' : 'RSA-SHA256';
       digestVerified = true;
-      rsaVerified = crypto.createVerify(sigAlg).update(signedBytes).verify(x509.publicKey, sigBytes);
     }
+
+    // Try every certificate in the PKCS#7 chain so both [Leaf, CA] and [CA, Leaf] ordering verify reliably
+    let matchedX509: crypto.X509Certificate | null = null;
+    for (const candidateCert of certs) {
+      try {
+        const candidateX509 = new crypto.X509Certificate(forge.pki.certificateToPem(candidateCert));
+        if (crypto.createVerify(sigAlg).update(dataToVerify).verify(candidateX509.publicKey, sigBytes)) {
+          rsaVerified = true;
+          matchedX509 = candidateX509;
+          break;
+        }
+      } catch {
+        // Try next cert in chain
+      }
+    }
+
+    const x509 = matchedX509 || new crypto.X509Certificate(forge.pki.certificateToPem(certs[certs.length - 1]));
 
     if (!digestVerified || !rsaVerified) {
       return {
@@ -616,18 +631,30 @@ export function verifyPdfDigitalSignature(pdfBuf: Buffer): PdfSignatureVerificat
 
     // Reject arbitrary self-signed PDFs: must chain to loaded UIDAI certs or bear official UIDAI/DigiLocker/CCA signer identity
     const uidaiCerts = loadUidaiCertificates();
-    const chainedToPinnedCert = uidaiCerts.some(c => {
-      try {
-        return x509.verify(c.publicKey);
-      } catch {
-        return false;
-      }
-    });
-    const identityBlob = `${x509.subject}\n${x509.issuer}`;
+    const chainMatchesUidai = uidaiCerts.some(pinned =>
+      certs.some(c => {
+        try {
+          const cx = new crypto.X509Certificate(forge.pki.certificateToPem(c));
+          return cx.verify(pinned.publicKey);
+        } catch {
+          return false;
+        }
+      })
+    );
+    const allChainText = certs
+      .map(c => {
+        try {
+          const cx = new crypto.X509Certificate(forge.pki.certificateToPem(c));
+          return `${cx.subject}\n${cx.issuer}`;
+        } catch {
+          return '';
+        }
+      })
+      .join('\n');
     const hasTrustedIndianGovSigner =
-      /Unique Identification Authority|UIDAI|DigiLocker|National e-Governance|NeGD|\(n\)Code|eMudhra|CCA India/i.test(identityBlob);
+      /Unique Identification Authority|UIDAI|DigiLocker|National e-Governance|NeGD|\(n\)Code|eMudhra|CCA India/i.test(allChainText);
 
-    if (!chainedToPinnedCert && !hasTrustedIndianGovSigner) {
+    if (!chainMatchesUidai && !hasTrustedIndianGovSigner) {
       return {
         hasSignature: true,
         signatureValid: false,
@@ -667,7 +694,9 @@ export function parseUidaiPdfText(rawText: string): {
   const genderMatch = /\b(Male|Female|Transgender|MALE|FEMALE|TRANSGENDER)\b/.exec(txt);
   const aadhaarMatch = /\b(?:\d{4}|X{4})\s+(?:\d{4}|X{4})\s+(\d{4})\b/i.exec(txt);
   const pinMatch = /\b([1-9][0-9]{5})\b/.exec(txt);
-  const nameMatch = /(?:To\s+|Name\s*:\s*)([A-Za-z][A-Za-z.\s]{2,60}?)(?=\s+(?:S\/O|D\/O|W\/O|C\/O|DOB|MALE|FEMALE|Address))/i.exec(txt);
+  const nameMatch =
+    /(?:To\s+(?:Enrolment\s+No\.?\s*[:\-]?\s*[\d/]+\s+)?|Name\s*:\s*)([A-Za-z][A-Za-z.\s]{2,60}?)(?=\s+(?:S\/O|D\/O|W\/O|C\/O|DOB|MALE|FEMALE|Address))/i.exec(txt);
+  const addrMatch = /(?:Address\s*:\s*|C\/O\s*|S\/O\s*|D\/O\s*|W\/O\s*)([\s\S]{10,220}?\b[1-9][0-9]{5}\b)/i.exec(txt);
 
   return {
     name: nameMatch ? nameMatch[1].trim() : '',
@@ -675,6 +704,6 @@ export function parseUidaiPdfText(rawText: string): {
     gender: genderMatch ? genderMatch[1].charAt(0).toUpperCase() : '',
     last4Digits: aadhaarMatch ? aadhaarMatch[1] : '0000',
     pincode: pinMatch ? pinMatch[1] : '',
-    address: txt.slice(0, 260),
+    address: addrMatch ? addrMatch[1].trim() : txt.slice(0, 260),
   };
 }
